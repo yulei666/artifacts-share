@@ -686,6 +686,24 @@ export async function versionEntryAndKind(env: Env, a: ArtifactRow, version: num
   return { entry, kind };
 }
 
+/** Resolves a ready version's effective ArtifactRow snapshot for owner preview/download; returns null if not ready. */
+export async function resolveReadyVersion(env: Env, a: ArtifactRow, version: number): Promise<ArtifactRow | null> {
+  const v = await env.DB.prepare("SELECT entry, kind FROM artifact_versions WHERE artifact_id = ? AND version = ? AND status = 'ready'")
+    .bind(a.id, version)
+    .first<{ entry: string | null; kind: ArtifactRow['kind'] | null }>();
+  if (!v) return null;
+  if (version === a.current_version) return a;
+  if (v.entry && v.kind) {
+    return { ...a, current_version: version, entry: v.entry, kind: v.kind };
+  }
+  const { results } = await env.DB.prepare('SELECT path FROM artifact_files WHERE artifact_id = ? AND version = ?').bind(a.id, version).all<{ path: string }>();
+  if (!results.length) return null;
+  const paths = results.map((r) => r.path);
+  const entry = v.entry ?? (paths.includes(a.entry) ? a.entry : inferEntry(paths) ?? paths.find((p) => isHtmlPath(p) || isMarkdownPath(p)) ?? paths[0]);
+  const kind = v.kind ?? kindOf(paths);
+  return { ...a, current_version: version, entry, kind };
+}
+
 export interface IncomingFile {
   path: string;
   body: FileBody;

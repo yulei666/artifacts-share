@@ -79,7 +79,7 @@ export async function downloadInfo(env: Env, req: Request, a: ArtifactRow, owner
 
 export function registerDownloadRoutes(
   app: Hono<AppEnv>,
-  viewable: (c: AppContext, publicId: string) => Promise<{ a: ArtifactRow; owner: boolean } | null>,
+  viewable: (c: AppContext, publicId: string) => Promise<{ a: ArtifactRow; owner: boolean; previewVersion: number | null } | null>,
 ) {
   // Access-code visitors trade the code for a short-lived download token (keeps the code out of URLs).
   app.post('/api/public/artifacts/:pid/download-token', async (c) => {
@@ -137,7 +137,7 @@ export function registerDownloadRoutes(
       headers.set('content-type', 'application/octet-stream');
       headers.set('content-length', String(obj.size));
       if (c.req.method === 'HEAD') return new Response(null, { headers });
-      if (!v.owner && c.req.method === 'GET') recordDownload(c.env, c.executionCtx, c.req.raw, a, 'source', obj.size);
+      if (!v.owner && v.previewVersion === null && c.req.method === 'GET') recordDownload(c.env, c.executionCtx, c.req.raw, a, 'source', obj.size);
       return new Response((obj as R2ObjectBody).body, { headers });
     }
 
@@ -149,7 +149,7 @@ export function registerDownloadRoutes(
     ]);
     const ver = (verRes.results[0] as { file_count: number; total_size: number; created_at: number } | undefined) ?? null;
     const files = filesRes.results as ZipFile[];
-    if (!v.owner && c.req.method === 'GET') recordDownload(c.env, c.executionCtx, c.req.raw, a, 'zip', ver?.total_size ?? 0);
+    if (!v.owner && v.previewVersion === null && c.req.method === 'GET') recordDownload(c.env, c.executionCtx, c.req.raw, a, 'zip', ver?.total_size ?? 0);
     return new Response(streamZip(c.env, c.executionCtx, a.id, a.current_version!, files, new Date((ver?.created_at ?? now()) * 1000)), { headers });
   });
 }

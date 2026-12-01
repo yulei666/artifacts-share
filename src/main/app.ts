@@ -8,7 +8,7 @@ import { captchaRequired, guardedAttempt, loginBucket, verifyAccessCode } from '
 import { analyticsEnabled, recordReferral } from '../lib/analytics';
 import { CAPTCHA_AFTER_FAILS, turnstileEnabled } from '../lib/turnstile';
 import { getInternal, getSettings, setInternal, updateSettings } from '../lib/settings';
-import { artifactView, getArtifact, getArtifactByPublicId, viewerUrl } from '../lib/store';
+import { artifactView, getArtifact, getArtifactByPublicId, resolveReadyVersion, viewerUrl } from '../lib/store';
 import type { HandoffTicket, UnlockProof } from '../content/gateway';
 import { api } from './api';
 import { downloadInfo, registerDownloadRoutes } from './download';
@@ -38,12 +38,35 @@ function adminCsp(env: Env, ref: URL): string {
 }
 
 /** One-time owner sign-in URL on the artifact's subdomain (sets the owner cookie, then goes to `next`). */
-async function ownerAuthUrl(env: Env, ref: URL, publicId: string, sessionId: string, next = '/'): Promise<string> {
-  const ticket = await signPayload(env.SECRET_KEY, { k: 'handoff', id: publicId, sid: sessionId, exp: now() + 60, n: randomToken(16) } satisfies HandoffTicket);
-  const target = new URL(`${contentOrigin(env, publicId, ref)}/__share/auth`);
+async function ownerAuthUrl(env: Env, ref: URL, publicId: string, sessionId: string, next = '/', version?: number): Promise<string> {
+  const payload: HandoffTicket = {
+    k: 'handoff',
+    id: publicId,
+    sid: sessionId,
+    exp: now() + 60,
+    n: randomToken(16),
+    ...(version !== undefined ? { v: version } : {}),
+  };
+  const ticket = await signPayload(env.SECRET_KEY, payload);
+  const target = new URL(`${contentOrigin(env, publicId, ref, version)}/__share/auth`);
   target.searchParams.set('ticket', ticket);
   target.searchParams.set('next', next);
   return target.toString();
+}
+
+function parsePreviewVersion(raw: string[] | undefined): number | null | 'invalid' {
+  if (!raw || raw.length === 0) return null;
+  if (raw.length > 1) return 'invalid';
+  if (!/^[1-9]\d{0,8}$/.test(raw[0])) return 'invalid';
+  return Number(raw[0]);
+}
+
+function tryContentOrigin(env: Env, publicId: string, ref: URL, version?: number): string | null {
+  try {
+    return contentOrigin(env, publicId, ref, version);
+  } catch {
+    return null;
+  }
 }
 
 export const app = new Hono<AppEnv>();
@@ -83,11 +106,20 @@ function isOwner(c: AppContext): boolean {
 /** Artifact as visible to the caller on the viewer page; null when it must look nonexistent. */
 async function viewable(c: AppContext, publicId: string) {
   if (!isUuid(publicId)) return null;
+  const previewVersion = parsePreviewVersion(c.req.queries('version'));
+  if (previewVersion === 'invalid') return null;
+  const owner = isOwner(c);
+  if (previewVersion !== null && !owner) return null;
   const a = await getArtifactByPublicId(c.env, publicId);
   if (!a || a.current_version == null) return null;
-  const owner = isOwner(c);
+  if (previewVersion !== null) {
+    if (!tryContentOrigin(c.env, a.public_id, new URL(c.req.url), previewVersion)) return null;
+    const target = await resolveReadyVersion(c.env, a, previewVersion);
+    if (!target) return null;
+    return { a: target, liveArtifact: a, owner, previewVersion };
+  }
   if (a.visibility === 'private' && !owner) return null;
-  return { a, owner };
+  return { a, liveArtifact: a, owner, previewVersion: null as number | null };
 }
 
 // The viewer shell: top bar + sandboxed iframe of the artifact's subdomain (see web/viewer.js).
@@ -95,7 +127,7 @@ app.get('/s/:pid/', (c) => c.redirect(`/s/${encodeURIComponent(c.req.param('pid'
 app.get('/s/:pid', async (c) => {
   const v = await viewable(c, c.req.param('pid'));
   const isGet = c.req.method === 'GET';
-  if (v && !v.owner && isGet) recordReferral(c.env, c.executionCtx, c.req.raw, v.a);
+  if (v && !v.owner && v.previewVersion === null && isGet) recordReferral(c.env, c.executionCtx, c.req.raw, v.a);
   const ref = new URL(c.req.url);
   const shellReq = new Request(new URL('/viewer', ref));
   if (v && isGet) {
@@ -106,14 +138,14 @@ app.get('/s/:pid', async (c) => {
     headers.delete('content-length');
     headers.delete('etag');
     headers.set('cache-control', 'private, no-store');
-    headers.set('x-robots-tag', v.a.visibility === 'public' && v.a.indexable ? 'all' : 'noindex, nofollow');
-    headers.append('link', `<${contentOrigin(c.env, v.a.public_id, ref)}>; rel=preconnect`);
+    headers.set('x-robots-tag', v.previewVersion === null && v.a.visibility === 'public' && v.a.indexable ? 'all' : 'noindex, nofollow');
+    headers.append('link', `<${contentOrigin(c.env, v.a.public_id, ref, v.previewVersion ?? undefined)}>; rel=preconnect`);
     return new Response(html, { status: 200, headers });
   }
   const shell = await c.env.ASSETS.fetch(shellReq);
   const res = new Response(shell.body, { status: v ? 200 : 404, headers: shell.headers });
   res.headers.set('cache-control', 'private, no-store');
-  res.headers.set('x-robots-tag', v && v.a.visibility === 'public' && v.a.indexable ? 'all' : 'noindex, nofollow');
+  res.headers.set('x-robots-tag', v && v.previewVersion === null && v.a.visibility === 'public' && v.a.indexable ? 'all' : 'noindex, nofollow');
   return res;
 });
 
@@ -149,26 +181,32 @@ async function unlockMetaCookie(env: Env, req: Request, a: ArtifactRow): Promise
   return hostCookie(UNLOCK_META_COOKIE, token, UNLOCK_META_TTL);
 }
 
-async function viewerInfo(c: AppContext, { a, owner }: { a: ArtifactRow; owner: boolean }, ref: URL) {
+async function viewerInfo(
+  c: AppContext,
+  { a, liveArtifact, owner, previewVersion }: { a: ArtifactRow; liveArtifact: ArtifactRow; owner: boolean; previewVersion: number | null },
+  ref: URL,
+) {
   // An access-code artifact's title is withheld until the visitor verifies the code.
   const [titleVisible, download] = await Promise.all([
     owner || a.visibility !== 'password' ? true : hasUnlockMeta(c.env, c.req.raw, a),
     downloadInfo(c.env, c.req.raw, a, owner),
   ]);
+  const version = previewVersion ?? undefined;
   const base = {
     download,
     public_id: a.public_id,
     title: titleVisible ? a.title : null,
     visibility: a.visibility,
     share_url: viewerUrl(c.env, a.public_id, ref),
-    content_url: `${contentOrigin(c.env, a.public_id, ref)}/`,
+    content_url: `${contentOrigin(c.env, a.public_id, ref, version)}/`,
     owner,
+    ...(previewVersion !== null ? { preview_version: previewVersion } : {}),
   };
   if (!owner) return base;
   const [artifact, frame_url] = await Promise.all([
-    artifactView(c.env, a, ref),
+    artifactView(c.env, liveArtifact, ref),
     // The iframe signs the owner in on the subdomain, so private/code-protected content shows directly.
-    ownerAuthUrl(c.env, ref, a.public_id, sessionOf(c)!.sessionId),
+    ownerAuthUrl(c.env, ref, a.public_id, sessionOf(c)!.sessionId, '/', version),
   ]);
   return { ...base, artifact, frame_url };
 }
@@ -526,17 +564,25 @@ app.all('/api/*', () => jsonError(404, 'not_found', 'Not found'));
 app.get('/handoff', async (c) => {
   const id = (c.req.query('id') ?? '').toLowerCase();
   const next = safeRelativePath(c.req.query('next'));
+  const version = parsePreviewVersion(c.req.queries('version'));
+  if (version === 'invalid') return c.redirect('/#/');
   const s = sessionOf(c);
   if (s?.method === 'bootstrap') return c.redirect('/#/setup'); // finish first-run setup first
   if (!s) {
-    const back = `/handoff?id=${encodeURIComponent(id)}&next=${encodeURIComponent(next)}`;
+    const back = `/handoff?id=${encodeURIComponent(id)}${version !== null ? `&version=${version}` : ''}&next=${encodeURIComponent(next)}`;
     return c.redirect(`/#/login?next=${encodeURIComponent(back)}`);
   }
   // `id` is the internal id (admin UI) or the subdomain id (owner sign-in link on a content page).
   const a = isUuid(id) ? ((await getArtifact(c.env, id)) ?? (await getArtifactByPublicId(c.env, id))) : null;
   if (!a) return c.redirect('/#/');
+  const ref = new URL(c.req.url);
+  if (version !== null) {
+    if (!tryContentOrigin(c.env, a.public_id, ref, version) || !(await resolveReadyVersion(c.env, a, version))) {
+      return c.redirect(`/#/a/${a.id}`);
+    }
+  }
   c.header('cache-control', 'no-store');
-  return c.redirect(await ownerAuthUrl(c.env, new URL(c.req.url), a.public_id, s.sessionId, next));
+  return c.redirect(await ownerAuthUrl(c.env, ref, a.public_id, s.sessionId, next, version ?? undefined));
 });
 
 // ---------- admin SPA ----------

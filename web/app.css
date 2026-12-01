@@ -209,6 +209,8 @@ pre.snippet { margin: 0; padding: 12px; background: var(--bg); border: 1px solid
 .empty { text-align: center; padding: 48px 16px; color: var(--muted); }
 .sso-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
 .err { color: var(--danger); }
+.version-actions-cell { width: 1%; white-space: nowrap; }
+.version-actions { flex-wrap: nowrap; gap: 6px; }
 
 /* toasts */
 #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: calc(100vw - 32px); }
@@ -224,6 +226,9 @@ body.viewer { height: 100vh; height: 100dvh; display: flex; flex-direction: colu
 }
 .vbar .brand { flex: none; }
 .vtitle { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vtitle-wrap { flex: 1; min-width: 0; overflow: hidden; display: flex; align-items: center; gap: 8px; }
+.vtitle-wrap .vtitle { flex: 0 1 auto; }
+.vver { flex: none; white-space: nowrap; color: var(--accent); }
 .vmenu-wrap { position: relative; flex: none; display: inline-flex; }
 .vmenu-toggle { width: 34px; height: 34px; padding: 0; }
 .vmenu-toggle .ico-close { display: none; }
@@ -259,6 +264,7 @@ main.vmain { flex: 1; min-height: 0; max-width: none; margin: 0; padding: 0; pos
 body.viewer.overlay-open .vframe { pointer-events: none; }
 @media (max-width: 640px) {
   .vbar { gap: 6px; padding: 7px 10px; min-height: 50px; }
+  .vtitle-wrap { gap: 6px; }
   .vbar button.sm { min-height: 38px; }
   .vmenu-toggle { width: 38px; height: 38px; }
   .vmenu-item { min-height: 44px; }

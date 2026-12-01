@@ -10,8 +10,14 @@ const LANG_PARAM = '__lang';
 const PROOF_PARAM = '__proof';
 
 // An access code in the share link is verified once for the viewer bar, passed to the iframe, and removed from the address bar.
-const rawPwd = new URLSearchParams(location.search).get('pwd');
-if (rawPwd) history.replaceState(null, '', location.pathname);
+const initSearch = new URLSearchParams(location.search);
+const previewVersionParams = initSearch.getAll('version');
+const rawPwd = initSearch.get('pwd');
+if (rawPwd) {
+  initSearch.delete('pwd');
+  const cleanSearch = initSearch.toString();
+  history.replaceState(null, '', location.pathname + (cleanSearch ? `?${cleanSearch}` : ''));
+}
 let linkCode = rawPwd || null;
 
 // ---------------- helpers ----------------
@@ -27,6 +33,7 @@ const ICONS = {
   chevron: ['M7 10l5 5 5-5'],
   download: ['M12 4v11', 'M7.5 10.5L12 15l4.5-4.5', 'M5 20h14'],
   external: ['M7 17L17 7', 'M9 7h8v8'],
+  live: ['M5 12h14', 'M13 6l6 6-6 6'],
   manage: [
     'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
     'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
@@ -82,7 +89,10 @@ function frameSrc() {
 
 /** Raw subdomain link for "open in new tab" (owners hop through sign-in, visitors go straight there). */
 function rawUrl() {
-  if (info.owner) return `/handoff?id=${info.public_id}&next=/`;
+  if (info.owner) {
+    const ver = info.preview_version ? `&version=${info.preview_version}` : '';
+    return `/handoff?id=${info.public_id}${ver}&next=/`;
+  }
   return linkCode && info.visibility === 'password' ? `${info.content_url}?pwd=${encodeURIComponent(linkCode)}` : info.content_url;
 }
 
@@ -319,6 +329,7 @@ document.addEventListener('keydown', (e) => {
  */
 async function startDownload(token, { skipCheck = false } = {}) {
   const u = new URL(`/s/${encodeURIComponent(publicId)}/download`, location.origin);
+  if (info?.preview_version) u.searchParams.set('version', String(info.preview_version));
   if (token) u.searchParams.set('token', token);
   if (!skipCheck) {
     const check = new URL(u);
@@ -414,7 +425,7 @@ window.addEventListener('message', async (e) => {
     if (info && info.title === null) {
       info.title = r.title;
       renderBar();
-      if (frame) frame.title = info.title || 'Artifact';
+      if (frame) frame.title = frameTitle();
     }
   } catch {
     // Keep the protected placeholder if the proof is stale or the network hiccups.
@@ -426,7 +437,7 @@ window.addEventListener('message', async (e) => {
 // ---------------- bar ----------------
 
 const logo = () => h('a', { class: 'brand', href: '/', title: 'Artifacts', 'aria-label': 'Artifacts' }, brandLogo());
-const signInHref = () => `/#/login?next=${encodeURIComponent(location.pathname)}`;
+const signInHref = () => `/#/login?next=${encodeURIComponent(location.pathname + location.search)}`;
 const menuSep = () => h('div', { class: 'vmenu-sep', 'aria-hidden': 'true' });
 
 function langMenuItem() {
@@ -481,8 +492,14 @@ function menuControl(entries) {
 
 function renderBar() {
   const title = info.title === null ? t('viewer.protected') : info.title || t('common.untitled');
-  document.title = `${title} · Artifacts`;
-  const items = [logo(), h('div', { class: 'vtitle', title }, title)];
+  const previewVer = info.preview_version ?? null;
+  const isHistoricalPreview = previewVer !== null && info.owner && previewVer !== info.artifact?.current_version;
+  document.title = previewVer !== null ? `v${previewVer} · ${title} · Artifacts` : `${title} · Artifacts`;
+  const titleEl =
+    previewVer !== null
+      ? h('div', { class: 'vtitle-wrap' }, h('div', { class: 'vtitle', title }, title), h('span', { class: 'badge vver' }, t('viewer.versionPreview', { v: previewVer })))
+      : h('div', { class: 'vtitle', title }, title);
+  const items = [logo(), titleEl];
   const menuEntries = [];
   if (info.download) menuEntries.push(downloadMenuItem());
   menuEntries.push(
@@ -490,15 +507,42 @@ function renderBar() {
   );
 
   if (info.owner) {
-    shareBtn = h(
-      'button',
-      { type: 'button', class: 'sm primary share-btn', 'aria-haspopup': 'dialog', 'aria-expanded': pop?.kind === 'share' ? 'true' : 'false' },
-      icon(info.visibility),
-      t('viewer.share'),
-      icon('chevron', 'ico chev'),
-    );
-    shareBtn.onclick = () => togglePopover('share');
-    items.push(shareBtn);
+    if (isHistoricalPreview) {
+      shareBtn = null;
+      const makeLiveBtn = h(
+        'button',
+        {
+          type: 'button',
+          class: 'sm primary',
+          onclick: async () => {
+            if (!confirm(t('viewer.makeLiveConfirm', { v: previewVer }))) return;
+            makeLiveBtn.disabled = true;
+            try {
+              const updated = await api('POST', `/api/v1/artifacts/${info.artifact.id}/versions/${previewVer}/activate`);
+              location.href = updated?.url || info.share_url;
+            } catch (e) {
+              makeLiveBtn.disabled = false;
+              toast(e.message || String(e), 'error');
+            }
+          },
+        },
+        t('detail.makeLive'),
+      );
+      items.push(makeLiveBtn);
+    } else {
+      shareBtn = h(
+        'button',
+        { type: 'button', class: 'sm primary share-btn', 'aria-haspopup': 'dialog', 'aria-expanded': pop?.kind === 'share' ? 'true' : 'false' },
+        icon(info.visibility),
+        t('viewer.share'),
+        icon('chevron', 'ico chev'),
+      );
+      shareBtn.onclick = () => togglePopover('share');
+      items.push(shareBtn);
+    }
+    if (previewVer !== null) {
+      menuEntries.push(h('a', { class: 'vmenu-item', href: info.share_url }, icon('live'), h('span', {}, t('viewer.viewLive'))));
+    }
     menuEntries.push(
       h('a', { class: 'vmenu-item', href: `/#/a/${info.artifact.id}` }, icon('manage'), h('span', {}, t('viewer.manage'))),
       menuSep(),
@@ -543,11 +587,16 @@ async function signOut() {
   location.reload();
 }
 
+function frameTitle() {
+  const base = info.title || 'Artifact';
+  return info.preview_version != null ? `v${info.preview_version} · ${base}` : base;
+}
+
 function renderFrame() {
   frame = h('iframe', {
     class: 'vframe',
     src: frameSrc(),
-    title: info.title || 'Artifact',
+    title: frameTitle(),
     // Scripts run on the artifact's own origin; no top navigation without a user click, so an
     // artifact can't silently redirect the viewer.
     sandbox:
@@ -575,7 +624,7 @@ function renderNotFound() {
       { class: 'card center stack' },
       h('h1', {}, t('viewer.notFoundTitle')),
       h('p', { class: 'muted' }, t('viewer.notFoundDesc')),
-      h('a', { href: `/#/login?next=${encodeURIComponent(location.pathname)}` }, t('viewer.ownerSignIn')),
+      h('a', { href: signInHref() }, t('viewer.ownerSignIn')),
     ),
   );
 }
@@ -586,14 +635,20 @@ function consumeInitInfo() {
   el.remove();
   try {
     const data = JSON.parse(el.textContent || '');
-    return data && data.public_id === publicId ? data : null;
+    const initVer = data?.preview_version == null ? null : String(data.preview_version);
+    const versionMatches =
+      previewVersionParams.length === 0 ? initVer === null : previewVersionParams.length === 1 && initVer === previewVersionParams[0];
+    return data && data.public_id === publicId && versionMatches ? data : null;
   } catch {
     return null;
   }
 }
 
 async function loadInfo({ useInit = false } = {}) {
-  info = (useInit && consumeInitInfo()) || (await api('GET', `/api/public/artifacts/${encodeURIComponent(publicId)}`));
+  const qs = previewVersionParams.length
+    ? `?${new URLSearchParams(previewVersionParams.map((v) => ['version', v])).toString()}`
+    : '';
+  info = (useInit && consumeInitInfo()) || (await api('GET', `/api/public/artifacts/${encodeURIComponent(publicId)}${qs}`));
   dlCaptchaKey = info.download?.turnstile_site_key ?? dlCaptchaKey;
 }
 
@@ -601,6 +656,7 @@ async function refresh() {
   await loadInfo();
   renderBar();
   if (pop?.kind === 'download' && !info.download?.needs_code) closePopover();
+  if (pop?.kind === 'share' && !shareBtn) closePopover();
   renderPopover();
 }
 
