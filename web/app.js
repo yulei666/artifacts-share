@@ -799,6 +799,7 @@ async function viewDetail(id) {
   if (seq !== routeSeq) return;
 
   const openBtn = h('a', { class: 'btn primary', href: a.url, target: '_blank', rel: 'noopener' }, t('detail.open'));
+  const previewLinks = [];
   const linkCodeEl = h('code', {}, a.url);
   const updatedVal = h('div', { class: 'v' }, fmtAgo(a.updated_at));
   const title = h('input', { value: a.title, placeholder: t('common.untitled') });
@@ -906,6 +907,7 @@ async function viewDetail(id) {
     title.value = a.title;
     linkCodeEl.textContent = a.url;
     openBtn.href = a.url;
+    for (const link of previewLinks) link.el.href = link.href();
     for (const [v, b] of Object.entries(segBtns)) b.classList.toggle('on', v === a.visibility);
     visHelp.textContent = t(`detail.help.${a.visibility}`);
     renderPasswordBox();
@@ -954,9 +956,22 @@ async function viewDetail(id) {
   );
 
   const versionRows = versions.items.map((v) => {
+    const isLive = v.version === versions.current_version;
+    const previewHref = () => (isLive ? a.url : `${a.url}?version=${v.version}`);
+    const previewLink = h(
+      'a',
+      { class: 'btn sm', href: previewHref(), target: '_blank', rel: 'noopener', 'aria-label': `${t('detail.preview')} v${v.version}` },
+      t('detail.preview'),
+    );
+    previewLinks.push({ el: previewLink, href: previewHref });
     const btn = h(
       'button',
-      { class: 'sm', onclick: () => act(btn, () => api('POST', `/api/v1/artifacts/${id}/versions/${v.version}/activate`).then(() => (toast(t('detail.madeLive', { v: v.version })), viewDetail(id)))) },
+      {
+        type: 'button',
+        class: 'sm',
+        'aria-label': `${t('detail.makeLive')} v${v.version}`,
+        onclick: () => act(btn, () => api('POST', `/api/v1/artifacts/${id}/versions/${v.version}/activate`).then(() => (toast(t('detail.madeLive', { v: v.version })), viewDetail(id)))),
+      },
       t('detail.makeLive'),
     );
     return h(
@@ -966,7 +981,11 @@ async function viewDetail(id) {
       h('td', { class: 'muted' }, t('detail.versionFiles', { n: v.file_count, size: fmtBytes(v.total_size) })),
       h('td', { class: 'muted hide-sm' }, fmtDate(v.created_at)),
       h('td', { class: 'muted hide-sm small' }, v.created_by?.startsWith('token') ? t('detail.viaApi') : t('detail.viaWeb')),
-      h('td', {}, v.version === versions.current_version ? h('span', { class: 'badge public' }, t('detail.live')) : btn),
+      h(
+        'td',
+        { class: 'version-actions-cell' },
+        h('div', { class: 'row version-actions' }, previewLink, isLive ? h('span', { class: 'badge public' }, t('detail.live')) : btn),
+      ),
     );
   });
 

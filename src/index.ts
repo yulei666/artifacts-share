@@ -13,7 +13,7 @@ export default {
         return app.fetch(req, env, ctx);
       case 'content':
         try {
-          return await handleContent(req, env, ctx, host.id);
+          return await handleContent(req, env, ctx, host.id, host.version);
         } catch (e) {
           console.error(e);
           return errorPage(pageCtx(env, req), 500, 'internal');

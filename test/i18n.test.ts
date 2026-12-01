@@ -94,11 +94,12 @@ describe('browser i18n core/admin split', () => {
       'share.desc.private',
       'share.desc.public',
       'share.desc.password',
-      // Viewer / unlock / download / share-popover API error codes handled by errorText() in ui.js.
+      // Viewer / unlock / download / share-popover / version-activate API error codes handled by errorText() in ui.js.
       'err.turnstile_required',
       'err.rate_limited',
       'err.rate_limited_wait',
       'err.not_found',
+      'err.version_not_found',
       'err.unauthorized',
       'err.csrf',
       'err.not_password_protected',
