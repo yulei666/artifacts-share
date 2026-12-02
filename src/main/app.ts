@@ -8,7 +8,7 @@ import { captchaRequired, guardedAttempt, loginBucket, verifyAccessCode } from '
 import { analyticsEnabled, recordReferral } from '../lib/analytics';
 import { CAPTCHA_AFTER_FAILS, turnstileEnabled } from '../lib/turnstile';
 import { getInternal, getSettings, setInternal, updateSettings } from '../lib/settings';
-import { artifactView, getArtifact, getArtifactByPublicId, resolveReadyVersion, viewerUrl } from '../lib/store';
+import { artifactView, getArtifact, getArtifactByPublicId, getArtifactWithReadyVersion, resolveReadyVersion, viewerUrl } from '../lib/store';
 import type { HandoffTicket, UnlockProof } from '../content/gateway';
 import { api } from './api';
 import { downloadInfo, registerDownloadRoutes } from './download';
@@ -109,15 +109,15 @@ async function viewable(c: AppContext, publicId: string) {
   const previewVersion = parsePreviewVersion(c.req.queries('version'));
   if (previewVersion === 'invalid') return null;
   const owner = isOwner(c);
-  if (previewVersion !== null && !owner) return null;
+  if (previewVersion !== null) {
+    if (!owner) return null;
+    if (!tryContentOrigin(c.env, publicId, new URL(c.req.url), previewVersion)) return null;
+    const resolved = await getArtifactWithReadyVersion(c.env, publicId, previewVersion);
+    if (!resolved || resolved.artifact.current_version == null || !resolved.target) return null;
+    return { a: resolved.target, liveArtifact: resolved.artifact, owner, previewVersion };
+  }
   const a = await getArtifactByPublicId(c.env, publicId);
   if (!a || a.current_version == null) return null;
-  if (previewVersion !== null) {
-    if (!tryContentOrigin(c.env, a.public_id, new URL(c.req.url), previewVersion)) return null;
-    const target = await resolveReadyVersion(c.env, a, previewVersion);
-    if (!target) return null;
-    return { a: target, liveArtifact: a, owner, previewVersion };
-  }
   if (a.visibility === 'private' && !owner) return null;
   return { a, liveArtifact: a, owner, previewVersion: null as number | null };
 }
