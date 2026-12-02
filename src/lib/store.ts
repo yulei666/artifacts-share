@@ -204,6 +204,7 @@ export async function requireArtifact(env: Env, id: string): Promise<ArtifactRow
 }
 
 export const viewerUrl = (env: Env, publicId: string, ref: URL) => `${mainOrigin(env, ref)}/s/${publicId}`;
+export const versionPreviewUrl = (env: Env, publicId: string, ref: URL, version: number) => `${viewerUrl(env, publicId, ref)}?version=${version}`;
 
 /** API view of an artifact. `withPassword: false` skips decrypting the access code (lists don't need it). */
 export async function artifactView(env: Env, a: ArtifactRow, ref: URL, opts: { withPassword?: boolean } = {}) {

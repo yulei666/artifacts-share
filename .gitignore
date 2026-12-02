@@ -6,3 +6,4 @@ dist/
 wrangler.dev.toml
 wrangler.toml
 wrangler.test.toml
+__pycache__/

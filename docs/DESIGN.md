@@ -490,7 +490,7 @@ Base：`https://share.example.com`
 | `POST` | `/api/v1/artifacts/{id}/password/reset` | 重新生成访问码 |
 | `POST` | `/api/v1/artifacts/{id}/regenerate-link` | 重新生成子域名（旧链接立即 404）；body `{ "reset_password": true }` 可同时重新生成访问码 |
 | `PUT` | `/api/v1/artifacts/{id}/content` | 更新内容 → 新版本（形态 A/B/C） |
-| `GET` | `/api/v1/artifacts/{id}/versions` | 版本列表 |
+| `GET` | `/api/v1/artifacts/{id}/versions` | 版本列表（每项含 `preview_url`，仅所有者登录后可用的版本预览链接） |
 | `POST` | `/api/v1/artifacts/{id}/versions/{v}/activate` | 回滚 |
 | `GET` | `/api/v1/artifacts/{id}/files?version=` | 文件清单 |
 | `GET` | `/api/v1/artifacts/{id}/files/{path}` | 下载原文件 |

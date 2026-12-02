@@ -20,7 +20,7 @@ An upload session expires after 24 hours. The helper reads ZIP entries locally a
 
 | Method and path | Effect |
 | --- | --- |
-| `GET /artifacts/{id}/versions` | List available versions and the current version. |
+| `GET /artifacts/{id}/versions` | List available versions and the current version. Each item includes `preview_url`, an owner-only version preview link requiring admin login. |
 | `POST /artifacts/{id}/versions/{version}/activate` | Make a retained version live. |
 | `POST /artifacts/{id}/password/reset` | Issue a new access code for an artifact in password mode. |
 | `POST /artifacts/{id}/regenerate-link` | Replace the public ID and invalidate the old link. Pass `{"reset_password":true}` to rotate the access code too. |
