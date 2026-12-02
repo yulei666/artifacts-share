@@ -380,12 +380,21 @@ def parse_artifact_id(value):
   return str(parsed)
 
 
+def add_boolean_option(parser, name):
+  if hasattr(argparse, 'BooleanOptionalAction'):
+    parser.add_argument(f'--{name}', action=argparse.BooleanOptionalAction)
+    return
+  dest = name.replace('-', '_')
+  parser.add_argument(f'--{name}', dest=dest, action='store_true', default=None)
+  parser.add_argument(f'--no-{name}', dest=dest, action='store_false', default=argparse.SUPPRESS)
+
+
 def add_metadata(parser):
   parser.add_argument('--title')
   parser.add_argument('--visibility', choices=VISIBILITIES)
   parser.add_argument('--entry')
-  parser.add_argument('--spa-fallback', action=argparse.BooleanOptionalAction)
-  parser.add_argument('--indexable', action=argparse.BooleanOptionalAction)
+  add_boolean_option(parser, 'spa-fallback')
+  add_boolean_option(parser, 'indexable')
 
 
 def configure(argv=None):
