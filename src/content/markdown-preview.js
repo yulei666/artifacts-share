@@ -139,7 +139,7 @@ async function highlightCode() {
   }
   if (!blocks.length) return;
   const { highlightBlocks } = await import('./markdown-highlight.js');
-  highlightBlocks(blocks);
+  await highlightBlocks(blocks);
 }
 
 async function renderDiagrams() {

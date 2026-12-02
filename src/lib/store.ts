@@ -107,32 +107,94 @@ export async function getArtifact(env: Env, id: string): Promise<ArtifactRow | n
   return env.DB.prepare('SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL').bind(id).first<ArtifactRow>();
 }
 
+function coalesceInFlight<T>(
+  store: WeakMap<D1Database, Map<string, Promise<T>>>,
+  db: D1Database,
+  key: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  let inFlight = store.get(db);
+  if (!inFlight) {
+    inFlight = new Map();
+    store.set(db, inFlight);
+  }
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const currentMap = inFlight;
+  let settled = false;
+  let pending: Promise<T> | undefined;
+  pending = (async () => {
+    try {
+      return await load();
+    } finally {
+      settled = true;
+      if (currentMap.get(key) === pending) currentMap.delete(key);
+    }
+  })();
+  if (!settled) currentMap.set(key, pending);
+  return pending;
+}
+
 const artifactByPublicIdInFlight = new WeakMap<D1Database, Map<string, Promise<ArtifactRow | null>>>();
 
 /** Looks up an artifact by its subdomain id, coalescing concurrent in-flight reads per isolate. */
 export async function getArtifactByPublicId(env: Env, publicId: string): Promise<ArtifactRow | null> {
-  let inFlight = artifactByPublicIdInFlight.get(env.DB);
-  if (!inFlight) {
-    inFlight = new Map();
-    artifactByPublicIdInFlight.set(env.DB, inFlight);
-  }
-  const existing = inFlight.get(publicId);
-  if (existing) return existing;
-  const currentMap = inFlight;
-  let settled = false;
-  let pending: Promise<ArtifactRow | null> | undefined;
-  pending = (async () => {
-    try {
-      return await env.DB.prepare('SELECT * FROM artifacts WHERE public_id = ? AND deleted_at IS NULL')
-        .bind(publicId)
-        .first<ArtifactRow>();
-    } finally {
-      settled = true;
-      if (currentMap.get(publicId) === pending) currentMap.delete(publicId);
+  return coalesceInFlight(artifactByPublicIdInFlight, env.DB, publicId, () =>
+    env.DB.prepare('SELECT * FROM artifacts WHERE public_id = ? AND deleted_at IS NULL')
+      .bind(publicId)
+      .first<ArtifactRow>(),
+  );
+}
+
+export interface ArtifactWithReadyVersion {
+  artifact: ArtifactRow;
+  target: ArtifactRow | null;
+}
+
+const artifactWithVersionInFlight = new WeakMap<D1Database, Map<string, Promise<ArtifactWithReadyVersion | null>>>();
+
+/**
+ * Looks up an artifact and a specific ready version in one D1 query (zero TTL cache),
+ * resolving the preview target using the same entry rules as version activation.
+ */
+export async function getArtifactWithReadyVersion(
+  env: Env,
+  publicId: string,
+  version: number,
+): Promise<ArtifactWithReadyVersion | null> {
+  return coalesceInFlight(artifactWithVersionInFlight, env.DB, `${publicId}:${version}`, async () => {
+    type JoinedRow = ArtifactRow & {
+      v_entry: string | null;
+      v_kind: ArtifactRow['kind'] | null;
+      v_status: string | null;
+      v_has_current_entry: number;
+    };
+    const row = await env.DB.prepare(
+      `SELECT a.*, v.entry AS v_entry, v.kind AS v_kind, v.status AS v_status,
+        CASE
+          WHEN v.status = 'ready' AND a.current_version IS NOT NULL AND v.version != a.current_version
+            AND v.entry IS NOT NULL AND v.kind IS NOT NULL AND v.entry != a.entry
+          THEN EXISTS (SELECT 1 FROM artifact_files f WHERE f.artifact_id = a.id AND f.version = v.version AND f.path = a.entry)
+          ELSE 0
+        END AS v_has_current_entry
+       FROM artifacts a
+       LEFT JOIN artifact_versions v ON v.artifact_id = a.id AND v.version = ?1
+       WHERE a.public_id = ?2 AND a.deleted_at IS NULL`,
+    )
+      .bind(version, publicId)
+      .first<JoinedRow>();
+    if (!row) return null;
+    const { v_entry, v_kind, v_status, v_has_current_entry, ...artifact } = row;
+    if (artifact.current_version == null || v_status !== 'ready') {
+      return { artifact, target: null };
     }
-  })();
-  if (!settled) currentMap.set(publicId, pending);
-  return pending;
+    const target = await resolveReadyVersionMeta(env, artifact, version, {
+      entry: v_entry,
+      kind: v_kind,
+      hasCurrentEntry: !!v_has_current_entry,
+    });
+    return { artifact, target };
+  });
 }
 
 export async function requireArtifact(env: Env, id: string): Promise<ArtifactRow> {
@@ -686,22 +748,52 @@ export async function versionEntryAndKind(env: Env, a: ArtifactRow, version: num
   return { entry, kind };
 }
 
+interface ReadyVersionMeta {
+  entry: string | null;
+  kind: ArtifactRow['kind'] | null;
+  hasCurrentEntry?: boolean;
+}
+
+/** Resolves a ready version's effective ArtifactRow using the same entry rule as versionEntryAndKind. */
+async function resolveReadyVersionMeta(
+  env: Env,
+  a: ArtifactRow,
+  version: number,
+  v: ReadyVersionMeta,
+): Promise<ArtifactRow | null> {
+  if (version === a.current_version) return a;
+  if (v.entry && v.kind) {
+    let entry = v.entry;
+    if (v.entry !== a.entry) {
+      const hasCurrent =
+        v.hasCurrentEntry !== undefined
+          ? v.hasCurrentEntry
+          : !!(await env.DB.prepare('SELECT 1 FROM artifact_files WHERE artifact_id = ? AND version = ? AND path = ?')
+              .bind(a.id, version, a.entry)
+              .first());
+      if (hasCurrent) entry = a.entry;
+    }
+    return { ...a, current_version: version, entry, kind: v.kind };
+  }
+  const { results } = await env.DB.prepare('SELECT path FROM artifact_files WHERE artifact_id = ? AND version = ?')
+    .bind(a.id, version)
+    .all<{ path: string }>();
+  if (!results.length) return null;
+  const paths = results.map((r) => r.path);
+  const entry = paths.includes(a.entry)
+    ? a.entry
+    : (v.entry ?? inferEntry(paths) ?? paths.find((p) => isHtmlPath(p) || isMarkdownPath(p)) ?? paths[0]);
+  const kind = v.kind ?? kindOf(paths);
+  return { ...a, current_version: version, entry, kind };
+}
+
 /** Resolves a ready version's effective ArtifactRow snapshot for owner preview/download; returns null if not ready. */
 export async function resolveReadyVersion(env: Env, a: ArtifactRow, version: number): Promise<ArtifactRow | null> {
   const v = await env.DB.prepare("SELECT entry, kind FROM artifact_versions WHERE artifact_id = ? AND version = ? AND status = 'ready'")
     .bind(a.id, version)
     .first<{ entry: string | null; kind: ArtifactRow['kind'] | null }>();
   if (!v) return null;
-  if (version === a.current_version) return a;
-  if (v.entry && v.kind) {
-    return { ...a, current_version: version, entry: v.entry, kind: v.kind };
-  }
-  const { results } = await env.DB.prepare('SELECT path FROM artifact_files WHERE artifact_id = ? AND version = ?').bind(a.id, version).all<{ path: string }>();
-  if (!results.length) return null;
-  const paths = results.map((r) => r.path);
-  const entry = v.entry ?? (paths.includes(a.entry) ? a.entry : inferEntry(paths) ?? paths.find((p) => isHtmlPath(p) || isMarkdownPath(p)) ?? paths[0]);
-  const kind = v.kind ?? kindOf(paths);
-  return { ...a, current_version: version, entry, kind };
+  return resolveReadyVersionMeta(env, a, version, v);
 }
 
 export interface IncomingFile {

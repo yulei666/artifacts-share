@@ -1,10 +1,11 @@
 import { env, exports } from 'cloudflare:workers';
 import { strFromU8, unzipSync } from 'fflate';
 import { beforeAll, describe, expect, it } from 'vitest';
-import type { Env } from '../src/env';
+import type { ArtifactRow, Env } from '../src/env';
 import worker from '../src/index';
 import { sha256Hex, signPayload } from '../src/lib/crypto';
 import { now } from '../src/lib/http';
+import { resolveReadyVersion } from '../src/lib/store';
 
 const MAIN = 'https://share.example.com';
 const ORIGIN = { origin: MAIN };
@@ -825,5 +826,190 @@ describe('historical version preview', () => {
     const missing = await api(`/handoff?id=${pid}&version=99&next=/`, { auth: 'session' });
     expect(missing.status).toBe(302);
     expect(missing.headers.get('location')).toBe(`/#/a/${created.id}`);
+  });
+
+  it('matches activate entry selection when previewing historical versions (patched entry kept if present, else version entry)', async () => {
+    // (a) v1 has index.html + about.html (v1 entry=index.html); v2 uploaded and admin patches entry=about.html.
+    // Both previewing v1 and activating v1 must serve v1's about.html.
+    const fd1 = new FormData();
+    fd1.append('file', new File(['<h1>Index v1</h1>'], 'index.html', { type: 'text/html' }));
+    fd1.append('file', new File(['<h1>About v1</h1>'], 'about.html', { type: 'text/html' }));
+    const a = await json(
+      await api('/api/v1/artifacts?title=EntryParityKeep&visibility=public', { method: 'POST', body: fd1 }),
+      201,
+    );
+    expect(a.entry).toBe('index.html');
+
+    const fd2 = new FormData();
+    fd2.append('file', new File(['<h1>Index v2</h1>'], 'index.html', { type: 'text/html' }));
+    fd2.append('file', new File(['<h1>About v2</h1>'], 'about.html', { type: 'text/html' }));
+    await json(await api(`/api/v1/artifacts/${a.id}/content`, { method: 'PUT', body: fd2 }), 200);
+    const patched = await json(
+      await api(`/api/v1/artifacts/${a.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ entry: 'about.html' }),
+      }),
+      200,
+    );
+    expect(patched.entry).toBe('about.html');
+
+    const infoA = await json(await api(`/api/public/artifacts/${a.public_id}?version=1`, { auth: 'session' }), 200);
+    const cookieA = await authCookieFromFrameUrl(infoA.frame_url, content(a.public_id, 1));
+    const previewA = await fetchRaw(`${content(a.public_id, 1)}/`, { headers: { cookie: cookieA } });
+    expect(previewA.status).toBe(200);
+    expect(await previewA.text()).toBe('<h1>About v1</h1>');
+
+    // resolveReadyVersion itself follows the same rule using a single-row point lookup (not listing all files).
+    const rowA = (await env.DB.prepare('SELECT * FROM artifacts WHERE id = ?').bind(a.id).first<ArtifactRow>())!;
+    const resolvedA = await resolveReadyVersion(env as unknown as Env, rowA, 1);
+    expect(resolvedA?.entry).toBe('about.html');
+
+    const activatedA = await json(await api(`/api/v1/artifacts/${a.id}/versions/1/activate`, { method: 'POST' }), 200);
+    expect(activatedA.entry).toBe('about.html');
+    const liveA = await fetchRaw(`${content(a.public_id)}/`);
+    expect(liveA.status).toBe(200);
+    expect(await liveA.text()).toBe('<h1>About v1</h1>');
+
+    // (b) v1 has only index.html; v2 has index.html + about.html with entry=about.html.
+    // Because about.html does not exist in v1, both previewing v1 and activating v1 must fall back to index.html.
+    const b = await json(
+      await api('/api/v1/artifacts?title=EntryParityFallback&visibility=public', {
+        method: 'POST',
+        headers: { 'content-type': 'text/html' },
+        body: '<h1>Only Index v1</h1>',
+      }),
+      201,
+    );
+    const bFd2 = new FormData();
+    bFd2.append('file', new File(['<h1>Index v2</h1>'], 'index.html', { type: 'text/html' }));
+    bFd2.append('file', new File(['<h1>About v2</h1>'], 'about.html', { type: 'text/html' }));
+    const bV2 = await json(
+      await api(`/api/v1/artifacts/${b.id}/content?entry=about.html`, { method: 'PUT', body: bFd2 }),
+      200,
+    );
+    expect(bV2.entry).toBe('about.html');
+
+    const infoB = await json(await api(`/api/public/artifacts/${b.public_id}?version=1`, { auth: 'session' }), 200);
+    expect(infoB.download.kind).toBe('html');
+    const cookieB = await authCookieFromFrameUrl(infoB.frame_url, content(b.public_id, 1));
+    const previewB = await fetchRaw(`${content(b.public_id, 1)}/`, { headers: { cookie: cookieB } });
+    expect(previewB.status).toBe(200);
+    expect(await previewB.text()).toBe('<h1>Only Index v1</h1>');
+
+    const rowB = (await env.DB.prepare('SELECT * FROM artifacts WHERE id = ?').bind(b.id).first<ArtifactRow>())!;
+    const resolvedB = await resolveReadyVersion(env as unknown as Env, rowB, 1);
+    expect(resolvedB?.entry).toBe('index.html');
+    expect(resolvedB?.kind).toBe('html');
+
+    const activatedB = await json(await api(`/api/v1/artifacts/${b.id}/versions/1/activate`, { method: 'POST' }), 200);
+    expect(activatedB.entry).toBe('index.html');
+    const liveB = await fetchRaw(`${content(b.public_id)}/`);
+    expect(liveB.status).toBe(200);
+    expect(await liveB.text()).toBe('<h1>Only Index v1</h1>');
+  });
+
+  it('uses a single artifacts+artifact_versions JOIN on preview requests in parallel with session check and without TTL caching', async () => {
+    const fd1 = new FormData();
+    fd1.append('file', new File(['<script src="/app.js"></script><p>v1</p>'], 'index.html', { type: 'text/html' }));
+    fd1.append('file', new File(['window.VER = 1;'], 'app.js', { type: 'text/javascript' }));
+    const created = await json(
+      await api('/api/v1/artifacts?title=SingleJoin&visibility=public', { method: 'POST', body: fd1 }),
+      201,
+    );
+    const fd2 = new FormData();
+    fd2.append('file', new File(['<script src="/app.js"></script><p>v2</p>'], 'index.html', { type: 'text/html' }));
+    fd2.append('file', new File(['window.VER = 2;'], 'app.js', { type: 'text/javascript' }));
+    await json(await api(`/api/v1/artifacts/${created.id}/content`, { method: 'PUT', body: fd2 }), 200);
+
+    const pid = created.public_id;
+    const info = await json(await api(`/api/public/artifacts/${pid}?version=1`, { auth: 'session' }), 200);
+    const v1Cookie = await authCookieFromFrameUrl(info.frame_url, content(pid, 1));
+
+    const queries: string[] = [];
+    let releaseJoin!: () => void;
+    const joinGate = new Promise<void>((r) => { releaseJoin = r; });
+    let joinStarted = false;
+    let sessionStartedWhileJoinPending = false;
+    let gateNextJoin = true;
+
+    const interceptFirst = (
+      targetStmt: D1PreparedStatement,
+      hook: (run: () => Promise<unknown>) => Promise<unknown>,
+    ): D1PreparedStatement =>
+      new Proxy(targetStmt, {
+        get(target, prop, receiver) {
+          if (prop === 'bind') return (...args: unknown[]) => interceptFirst(target.bind(...args), hook);
+          if (prop === 'first') return (col?: string) => hook(() => (col === undefined ? target.first() : target.first(col)));
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+    const spyEnv: Env = {
+      ...(env as unknown as Env),
+      DB: new Proxy(env.DB, {
+        get(target, prop, receiver) {
+          if (prop === 'prepare') {
+            return (sql: string) => {
+              queries.push(sql);
+              const stmt = target.prepare(sql);
+              if (gateNextJoin && sql.includes('LEFT JOIN artifact_versions')) {
+                gateNextJoin = false;
+                return interceptFirst(stmt, async (run) => {
+                  joinStarted = true;
+                  await joinGate;
+                  return run();
+                });
+              }
+              if (sql.includes('FROM sessions WHERE id')) {
+                return interceptFirst(stmt, async (run) => {
+                  if (joinStarted) sessionStartedWhileJoinPending = true;
+                  releaseJoin();
+                  return run();
+                });
+              }
+              return stmt;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }),
+    };
+
+    // Preview subresource request executes 1 joined artifacts+artifact_versions query in parallel with 1 sessions query.
+    const subRes = await callWorker(spyEnv, `${content(pid, 1)}/app.js`, { headers: { cookie: v1Cookie } });
+    expect(subRes.res.status).toBe(200);
+    expect(await subRes.res.text()).toBe('window.VER = 1;');
+    await subRes.flush();
+
+    expect(sessionStartedWhileJoinPending).toBe(true);
+    const artifactOrVersionQueries = queries.filter((sql) => sql.includes('FROM artifacts') || sql.includes('FROM artifact_versions'));
+    expect(artifactOrVersionQueries).toHaveLength(1);
+    expect(artifactOrVersionQueries[0]).toMatch(/LEFT JOIN artifact_versions/i);
+    expect(queries.filter((sql) => sql.includes('FROM sessions'))).toHaveLength(1);
+    expect(queries).toHaveLength(2);
+
+    // /api/public/artifacts/:pid?version=1 also uses the single JOIN in viewable() rather than separate artifacts + artifact_versions queries.
+    queries.length = 0;
+    const metaRes = await callWorker(spyEnv, `${MAIN}/api/public/artifacts/${pid}?version=1`, {
+      headers: { cookie: session, ...ORIGIN },
+    });
+    expect(metaRes.res.status).toBe(200);
+    const metaBody = await metaRes.res.json() as { preview_version: number; artifact: { current_version: number } };
+    await metaRes.flush();
+    expect(metaBody.preview_version).toBe(1);
+    expect(metaBody.artifact.current_version).toBe(2);
+    const viewableArtifactQueries = queries.filter((sql) => sql.includes('FROM artifacts'));
+    expect(viewableArtifactQueries).toHaveLength(1);
+    expect(viewableArtifactQueries[0]).toMatch(/LEFT JOIN artifact_versions/i);
+
+    // Zero TTL cache: retiring v1 immediately returns 404 on the next preview request.
+    await env.DB.prepare("UPDATE artifact_versions SET status = 'purged' WHERE artifact_id = ? AND version = 1").bind(created.id).run();
+    const afterPurge = await callWorker(spyEnv, `${content(pid, 1)}/app.js`, { headers: { cookie: v1Cookie } });
+    expect(afterPurge.res.status).toBe(404);
+    await afterPurge.res.arrayBuffer();
+    await afterPurge.flush();
   });
 });

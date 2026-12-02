@@ -3,7 +3,7 @@ import { signPayload, verifyPayload } from '../lib/crypto';
 import { mainOrigin } from '../lib/hosts';
 import { clearHostCookie, hostCookie, HttpError, localPath, now, parseCookies, readBodyLimited, safeRelativePath } from '../lib/http';
 import { type AttemptResult, captchaRequired, verifyAccessCode } from '../lib/access';
-import { getArtifactByPublicId, resolveReadyVersion } from '../lib/store';
+import { getArtifactByPublicId, getArtifactWithReadyVersion } from '../lib/store';
 import { cookiesBlockedPage, errorPage, LANG_PARAM, type MessageKey, notFoundPage, type PageCtx, resolveLang, type UnlockError, UNLOCKED_SCRIPT, unlockNotifyPage, unlockPage } from './pages';
 import { markdownAsset } from './markdown';
 import { serveFile } from './serve';
@@ -100,27 +100,34 @@ export async function handleContent(req: Request, env: Env, execCtx: ExecutionCo
 
   const ownerLogin = `${mainOrigin(env, url)}/handoff?id=${id}${previewVersion !== undefined ? `&version=${previewVersion}` : ''}&next=${encodeURIComponent(returnPath(url))}`;
   const cookies = parseCookies(req.headers.get('cookie'));
-  if (previewVersion !== undefined && !cookies['__Host-as_owner']) return notFoundPage(ctx, ownerLogin);
-  const [a, owner] = cookies['__Host-as_owner']
-    ? await Promise.all([getArtifactByPublicId(env, id), isOwner(env, cookies, id, previewVersion)])
-    : [await getArtifactByPublicId(env, id), false];
-  if (!a || a.current_version == null) return notFoundPage(ctx, ownerLogin);
 
   // Version-pinned previews are strictly owner-only, never indexed, never cached at the edge, and never counted as views.
   if (previewVersion !== undefined) {
+    if (!cookies['__Host-as_owner']) return notFoundPage(ctx, ownerLogin);
+    const [resolved, owner] = await Promise.all([
+      getArtifactWithReadyVersion(env, id, previewVersion),
+      isOwner(env, cookies, id, previewVersion),
+    ]);
+    const a = resolved?.artifact ?? null;
+    if (!a || a.current_version == null) return notFoundPage(ctx, ownerLogin);
     if (url.searchParams.has(CHECK_PARAM)) {
       if (owner) return redirect(returnPath(url, a.visibility === 'password' ? ['pwd'] : []));
       return notFoundPage(ctx, ownerLogin);
     }
     if (!owner) return notFoundPage(ctx, ownerLogin);
     if (url.pathname === '/robots.txt') return robotsDisallow();
-    const target = await resolveReadyVersion(env, a, previewVersion);
+    const target = resolved?.target ?? null;
     if (!target) return notFoundPage(ctx);
     if (url.searchParams.has(LANG_PARAM) || url.searchParams.has(PROOF_PARAM) || (a.visibility === 'password' && url.searchParams.has('pwd'))) {
       return redirect(returnPath(url, a.visibility === 'password' ? ['pwd'] : []));
     }
     return serveFile(req, env, execCtx, target, { isPublic: false, ancestors: ctx.ancestors, lang: ctx.lang, countView: false });
   }
+
+  const [a, owner] = cookies['__Host-as_owner']
+    ? await Promise.all([getArtifactByPublicId(env, id), isOwner(env, cookies, id)])
+    : [await getArtifactByPublicId(env, id), false];
+  if (!a || a.current_version == null) return notFoundPage(ctx, ownerLogin);
 
   const indexable = a.visibility === 'public' && !!a.indexable;
 
