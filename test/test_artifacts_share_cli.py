@@ -573,11 +573,9 @@ class ArtifactsShareCliTests(unittest.TestCase):
           'f01.txt': (f01_started, release_in_flight),
         },
       ) as server:
-        with (
-          self._env(server.origin),
-          mock.patch.object(artifacts_share, 'ZipFile', TrackingZipFile),
-          mock.patch.object(artifacts_share, 'wait', side_effect=interrupt_on_wait),
-        ):
+        with self._env(server.origin), \
+          mock.patch.object(artifacts_share, 'ZipFile', TrackingZipFile), \
+          mock.patch.object(artifacts_share, 'wait', side_effect=interrupt_on_wait):
           args = artifacts_share.configure(['publish', str(zip_path), '--concurrency', '2'])
           with self.assertRaises(KeyboardInterrupt):
             artifacts_share.execute(args)
@@ -599,10 +597,8 @@ class ArtifactsShareCliTests(unittest.TestCase):
       expected = self._make_sample_dir(src, count=4)
 
       with MockShareServer() as server:
-        with (
-          self._env(server.origin),
-          mock.patch.object(artifacts_share, 'ThreadPoolExecutor', side_effect=AssertionError('should not spawn pool')),
-        ):
+        with self._env(server.origin), \
+          mock.patch.object(artifacts_share, 'ThreadPoolExecutor', side_effect=AssertionError('should not spawn pool')):
           args = artifacts_share.configure(['publish', str(src), '--concurrency', '1'])
           artifacts_share.execute(args)
 
@@ -616,10 +612,8 @@ class ArtifactsShareCliTests(unittest.TestCase):
       html.write_bytes(b'<h1>Single file</h1>')
 
       with MockShareServer() as server:
-        with (
-          self._env(server.origin),
-          mock.patch.object(artifacts_share, 'ThreadPoolExecutor', side_effect=AssertionError('should not spawn pool')),
-        ):
+        with self._env(server.origin), \
+          mock.patch.object(artifacts_share, 'ThreadPoolExecutor', side_effect=AssertionError('should not spawn pool')):
           args = artifacts_share.configure(['publish', str(html)])
           self.assertEqual(args.concurrency, artifacts_share.DEFAULT_CONCURRENCY)
           artifacts_share.execute(args)
@@ -672,6 +666,37 @@ class ArtifactsShareCliTests(unittest.TestCase):
         with self.assertRaises(artifacts_share.ShareError) as ctx:
           artifacts_share.execute(args)
       self.assertNotIn(TEST_TOKEN, str(ctx.exception))
+
+  def test_boolean_metadata_options_with_and_without_boolean_optional_action(self):
+    def check_cases():
+      for cmd in (['publish', 'index.html'], ['patch', '11111111-2222-4333-8444-555555555555']):
+        omitted = artifacts_share.configure(cmd)
+        self.assertIsNone(omitted.spa_fallback)
+        self.assertIsNone(omitted.indexable)
+        self.assertEqual(artifacts_share.metadata(omitted), {})
+
+        enabled = artifacts_share.configure(cmd + ['--spa-fallback', '--indexable'])
+        self.assertIs(enabled.spa_fallback, True)
+        self.assertIs(enabled.indexable, True)
+
+        disabled = artifacts_share.configure(cmd + ['--no-spa-fallback', '--no-indexable'])
+        self.assertIs(disabled.spa_fallback, False)
+        self.assertIs(disabled.indexable, False)
+
+        last_false = artifacts_share.configure(cmd + ['--spa-fallback', '--no-spa-fallback'])
+        self.assertIs(last_false.spa_fallback, False)
+
+        last_true = artifacts_share.configure(cmd + ['--no-indexable', '--indexable'])
+        self.assertIs(last_true.indexable, True)
+
+    check_cases()
+    if hasattr(artifacts_share.argparse, 'BooleanOptionalAction'):
+      saved = artifacts_share.argparse.BooleanOptionalAction
+      delattr(artifacts_share.argparse, 'BooleanOptionalAction')
+      try:
+        check_cases()
+      finally:
+        artifacts_share.argparse.BooleanOptionalAction = saved
 
 
 if __name__ == '__main__':
