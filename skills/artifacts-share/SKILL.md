@@ -21,7 +21,7 @@ Keep the file outside the repository and restrict it to the account running the 
 ## Publish or update
 
 1. Identify the HTML or Markdown file, ZIP, or built output directory the user wants to publish. For directories and ZIPs, run a dry run and review the manifest for unintended files or secrets. Build from source first when the user wants a runnable site.
-2. Use the commands below with `<skill-dir>` replaced by the folder containing this file. New artifacts default to `private`. Pass `--visibility public` or `--visibility password` when the user requests that access. Set `--entry` only when the entry needs to be explicit. Set `--spa-fallback` for client-side routing when needed.
+2. Use the commands below with `<skill-dir>` replaced by the folder containing this file. New artifacts default to `private`. Pass `--visibility public` or `--visibility password` when the user requests that access. Set `--entry` only when the entry needs to be explicit. Set `--spa-fallback` for client-side routing when needed. Multi-file uploads run concurrently by default (up to 6 files at a time); pass `--concurrency 1..16` to adjust.
 3. For an update, pass the internal `id` from the authenticated API as `--artifact-id`. A share URL contains the public ID, which may differ from the internal ID after a link has been regenerated. If given a share URL or title, use `list --query` and follow `next_cursor` as needed. Match the exact `url` or `public_id` for links and resolve ambiguous title matches before writing. Leave visibility and other metadata unset to preserve them on updates.
 4. Return the API's `url`, current version, and visibility. A private link requires owner login. For access-code shares, use `--include-access-code` when the user wants the code or an auto-unlock link. Append `?pwd=<URL-encoded code>` only if requested.
 
@@ -35,6 +35,6 @@ python3 <skill-dir>/scripts/artifacts_share.py patch <id> --visibility private
 python3 <skill-dir>/scripts/artifacts_share.py versions <id>
 ```
 
-If commit fails or the result is unclear, use the reported artifact ID and version to check what happened before retrying. The server can store a superseded version without making it current.
+If commit fails or the result is unclear, use the reported artifact ID and version to check what happened before retrying. The server can store a superseded version without making it current. The `versions` command returns each retained version's `preview_url`, an owner-only version preview link that requires admin login.
 
 Read [the API reference](references/api.md) for version activation, code or link rotation, downloads, deletion, and direct HTTP requests.

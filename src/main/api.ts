@@ -19,6 +19,7 @@ import {
   r2Key,
   regenerateLink,
   versionEntryAndKind,
+  versionPreviewUrl,
   requireArtifact,
   requireUpload,
   softDeleteArtifact,
@@ -240,8 +241,13 @@ api.get('/artifacts/:id/versions', async (c) => {
     "SELECT version, file_count, total_size, created_at, created_by FROM artifact_versions WHERE artifact_id = ? AND status = 'ready' ORDER BY version DESC",
   )
     .bind(a.id)
-    .all();
-  return c.json({ current_version: a.current_version, items: results });
+    .all<{ version: number; file_count: number; total_size: number; created_at: number; created_by: string | null }>();
+  const ref = new URL(c.req.url);
+  const items = results.map((v) => ({
+    ...v,
+    preview_url: versionPreviewUrl(c.env, a.public_id, ref, v.version),
+  }));
+  return c.json({ current_version: a.current_version, items });
 });
 
 api.post('/artifacts/:id/versions/:v/activate', async (c) => {

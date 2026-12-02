@@ -1012,4 +1012,85 @@ describe('historical version preview', () => {
     await afterPurge.res.arrayBuffer();
     await afterPurge.flush();
   });
+
+  it('returns version-pinned preview_url for every ready version and updates it on link regeneration', async () => {
+    const created = await json(
+      await api('/api/v1/artifacts?title=VersionsPreviewUrl&visibility=public', {
+        method: 'POST',
+        headers: { 'content-type': 'text/html' },
+        body: '<h1>v1 body</h1>',
+      }),
+      201,
+    );
+    await json(
+      await api(`/api/v1/artifacts/${created.id}/content`, {
+        method: 'PUT',
+        headers: { 'content-type': 'text/html' },
+        body: '<h1>v2 body</h1>',
+      }),
+      200,
+    );
+
+    const pid = created.public_id;
+    const versions = await json<{
+      current_version: number;
+      items: Array<{ version: number; preview_url: string }>;
+    }>(await api(`/api/v1/artifacts/${created.id}/versions`), 200);
+    expect(versions.current_version).toBe(2);
+    expect(versions.items.map((v) => ({ version: v.version, preview_url: v.preview_url }))).toEqual([
+      { version: 2, preview_url: `${MAIN}/s/${pid}?version=2` },
+      { version: 1, preview_url: `${MAIN}/s/${pid}?version=1` },
+    ]);
+
+    for (const item of versions.items) {
+      // Owner gets 200 and loads that exact preview_version.
+      const ownerShell = await fetchRaw(item.preview_url, { headers: { cookie: session } });
+      expect(ownerShell.status, `owner v${item.version}`).toBe(200);
+      const html = await ownerShell.text();
+      const match = html.match(/<script type="application\/json" id="viewer-init">([\s\S]*?)<\/script>/);
+      expect(match, `viewer-init v${item.version}`).toBeTruthy();
+      const init = JSON.parse(match![1]);
+      expect(init.preview_version).toBe(item.version);
+      expect(init.content_url).toBe(`${content(pid, item.version)}/`);
+
+      const cookie = await authCookieFromFrameUrl(init.frame_url, content(pid, item.version));
+      const contentRes = await fetchRaw(`${content(pid, item.version)}/`, {
+        headers: { cookie, 'user-agent': BROWSER_UA, 'sec-fetch-dest': 'iframe' },
+      });
+      expect(contentRes.status, `content v${item.version}`).toBe(200);
+      expect(await contentRes.text()).toBe(`<h1>v${item.version} body</h1>`);
+
+      // Non-owners (anonymous and API token callers) get 404.
+      expect((await fetchRaw(item.preview_url)).status, `anon v${item.version}`).toBe(404);
+      expect(
+        (await fetchRaw(item.preview_url, { headers: { authorization: `Bearer ${token}` } })).status,
+        `token v${item.version}`,
+      ).toBe(404);
+    }
+
+    // Regenerating the share link updates preview_url to the new public_id.
+    const oldV1Url = versions.items.find((v) => v.version === 1)!.preview_url;
+    const regen = await json(await api(`/api/v1/artifacts/${created.id}/regenerate-link`, { method: 'POST' }), 200);
+    const newPid = regen.public_id;
+    expect(newPid).not.toBe(pid);
+
+    const afterRegen = await json<{
+      current_version: number;
+      items: Array<{ version: number; preview_url: string }>;
+    }>(await api(`/api/v1/artifacts/${created.id}/versions`), 200);
+    expect(afterRegen.items.map((v) => ({ version: v.version, preview_url: v.preview_url }))).toEqual([
+      { version: 2, preview_url: `${MAIN}/s/${newPid}?version=2` },
+      { version: 1, preview_url: `${MAIN}/s/${newPid}?version=1` },
+    ]);
+
+    expect((await fetchRaw(oldV1Url, { headers: { cookie: session } })).status).toBe(404);
+    const newV1Url = afterRegen.items.find((v) => v.version === 1)!.preview_url;
+    const newOwnerShell = await fetchRaw(newV1Url, { headers: { cookie: session } });
+    expect(newOwnerShell.status).toBe(200);
+    const newHtml = await newOwnerShell.text();
+    const newMatch = newHtml.match(/<script type="application\/json" id="viewer-init">([\s\S]*?)<\/script>/);
+    expect(newMatch).toBeTruthy();
+    expect(JSON.parse(newMatch![1]).preview_version).toBe(1);
+    expect((await fetchRaw(newV1Url)).status).toBe(404);
+  });
 });

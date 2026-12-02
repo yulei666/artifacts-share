@@ -2,6 +2,7 @@
 """Publish and manage artifacts through the Artifacts Share API."""
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 from http.client import HTTPException
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -18,6 +20,8 @@ from zipfile import BadZipFile, ZipFile
 
 VISIBILITIES = ('private', 'password', 'public')
 METADATA = ('title', 'visibility', 'entry', 'spa_fallback', 'indexable')
+DEFAULT_CONCURRENCY = 6
+MAX_CONCURRENCY = 16
 
 
 class ShareError(Exception):
@@ -91,7 +95,14 @@ class Client:
       'Accept': 'application/json',
       'User-Agent': 'artifacts-share-skill/1.0',
     }
-    self.opener = build_opener(NoRedirect())
+    self._local = threading.local()
+
+  def _opener(self):
+    opener = getattr(self._local, 'opener', None)
+    if opener is None:
+      opener = build_opener(NoRedirect())
+      self._local.opener = opener
+    return opener
 
   def request(self, method, endpoint, *, data=None, file=None, size=None):
     headers = dict(self.headers)
@@ -106,7 +117,7 @@ class Client:
 
     try:
       request = Request(self.base + endpoint, data=body, headers=headers, method=method)
-      with self.opener.open(request, timeout=90) as response:
+      with self._opener().open(request, timeout=90) as response:
         payload = response.read()
     except HTTPError as error:
       with error:
@@ -157,6 +168,45 @@ def walk_folder(root, path=None):
       raise ShareError(f'Expected a regular file: {name!r}')
 
 
+class _ZipPool:
+  """Per-thread ZipFile handle pool so concurrent reads never share a single ZipFile."""
+
+  def __init__(self, path):
+    self._path = path
+    self._lock = threading.Lock()
+    self._local = threading.local()
+    self._archives = []
+    self._closed = False
+
+  def open_member(self, member):
+    if self._closed:
+      raise RuntimeError('ZIP archive pool is closed.')
+    archive = getattr(self._local, 'archive', None)
+    if archive is None:
+      archive = ZipFile(self._path)
+      with self._lock:
+        if self._closed:
+          archive.close()
+          raise RuntimeError('ZIP archive pool is closed.')
+        self._archives.append(archive)
+        self._local.archive = archive
+    return archive.open(member)
+
+  def close(self):
+    with self._lock:
+      self._closed = True
+      archives = list(self._archives)
+      self._archives.clear()
+    errors = []
+    for archive in archives:
+      try:
+        archive.close()
+      except OSError as error:
+        errors.append(error)
+    if errors:
+      raise errors[0]
+
+
 @contextlib.contextmanager
 def upload_files(source):
   if source.is_symlink():
@@ -178,10 +228,15 @@ def upload_files(source):
         files.append((validate_path(name), member.file_size, member))
       root = files[0][0].partition('/')[0] + '/' if files else ''
       strip = root if root and all(name.startswith(root) for name, _, _ in files) else ''
+      entries = [(validate_path(name[len(strip):]), size, member) for name, size, member in files]
+    pool = _ZipPool(source)
+    try:
       yield [
-        (validate_path(name[len(strip):]), size, lambda _mode, member=member: archive.open(member))
-        for name, size, member in files
+        (name, size, lambda _mode, member=member: pool.open_member(member))
+        for name, size, member in entries
       ], strip
+    finally:
+      pool.close()
   else:
     raise ShareError(f'Choose an HTML or Markdown file, a directory, or a ZIP: {source}')
 
@@ -195,7 +250,79 @@ def show_artifact(result, include_access_code=False):
   return {key: value for key, value in result.items() if key != 'password' or include_access_code}
 
 
+def upload_one(client, endpoint, name, size, open_file):
+  with open_file('rb') as file:
+    client.request('PUT', f"{endpoint}/files/{quote(name, safe='/')}", file=file, size=size)
+
+
+def upload_session_files(client, endpoint, files, concurrency):
+  workers = min(concurrency, len(files))
+  if workers <= 1:
+    for name, size, open_file in files:
+      upload_one(client, endpoint, name, size, open_file)
+    return
+
+  cancel = threading.Event()
+
+  def worker(item):
+    if cancel.is_set():
+      return
+    name, size, open_file = item
+    try:
+      upload_one(client, endpoint, name, size, open_file)
+    except BaseException:
+      cancel.set()
+      raise
+
+  executor = ThreadPoolExecutor(max_workers=workers)
+  in_flight = set()
+  first_error = None
+  try:
+    pending = iter(files)
+    while len(in_flight) < workers and not cancel.is_set():
+      item = next(pending, None)
+      if item is None:
+        break
+      in_flight.add(executor.submit(worker, item))
+
+    while in_flight:
+      done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+      for future in done:
+        error = future.exception()
+        if error is not None:
+          cancel.set()
+          if first_error is None:
+            first_error = error
+      if first_error is not None:
+        break
+      while len(in_flight) < workers and not cancel.is_set():
+        item = next(pending, None)
+        if item is None:
+          break
+        in_flight.add(executor.submit(worker, item))
+  finally:
+    cancel.set()
+    for future in in_flight:
+      future.cancel()
+    executor.shutdown(wait=True)
+
+  if first_error is None:
+    for future in in_flight:
+      if not future.cancelled():
+        error = future.exception()
+        if error is not None:
+          first_error = error
+          break
+
+  if first_error is not None:
+    raise first_error
+
+
 def publish(args):
+  concurrency = getattr(args, 'concurrency', DEFAULT_CONCURRENCY)
+  if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= MAX_CONCURRENCY:
+    raise ShareError(f'Concurrency must be an integer between 1 and {MAX_CONCURRENCY}.')
+
   meta = metadata(args)
   if args.artifact_id:
     meta['artifact_id'] = args.artifact_id
@@ -225,9 +352,7 @@ def publish(args):
     session = client.request('POST', '/uploads', data={**meta, 'files': names})
     endpoint = f"/uploads/{quote(session['upload_id'], safe='')}"
     try:
-      for name, size, open_file in files:
-        with open_file('rb') as file:
-          client.request('PUT', f"{endpoint}/files/{quote(name, safe='/')}", file=file, size=size)
+      upload_session_files(client, endpoint, files, concurrency)
     except (ShareError, OSError, ValueError, BadZipFile, RuntimeError, KeyboardInterrupt):
       try:
         client.request('DELETE', endpoint)
@@ -263,13 +388,21 @@ def add_metadata(parser):
   parser.add_argument('--indexable', action=argparse.BooleanOptionalAction)
 
 
-def configure():
+def configure(argv=None):
   parser = argparse.ArgumentParser(description=__doc__)
   commands = parser.add_subparsers(dest='command', required=True)
   upload = commands.add_parser('publish', help='publish an HTML or Markdown file, directory, or ZIP')
   upload.add_argument('source', type=Path)
   upload.add_argument('--artifact-id', type=parse_artifact_id, help='publish a new version of this artifact')
   upload.add_argument('--dry-run', action='store_true', help='print the local file list without contacting the API')
+  upload.add_argument(
+    '--concurrency',
+    type=int,
+    choices=range(1, MAX_CONCURRENCY + 1),
+    metavar=f'1..{MAX_CONCURRENCY}',
+    default=DEFAULT_CONCURRENCY,
+    help=f'concurrent file uploads (default: {DEFAULT_CONCURRENCY})',
+  )
   add_metadata(upload)
   listing = commands.add_parser('list', help='list or search artifacts')
   listing.add_argument('--query')
@@ -285,7 +418,7 @@ def configure():
     command.add_argument('artifact_id', type=parse_artifact_id)
   for command in (upload, detail, patch):
     command.add_argument('--include-access-code', action='store_true', help='include the access code in JSON output')
-  return parser.parse_args()
+  return parser.parse_args(argv)
 
 
 def execute(args):
