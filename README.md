@@ -106,22 +106,22 @@ npx wrangler secret put TURNSTILE_SECRET_KEY
 
 ### 可选：访问统计（Workers Analytics Engine）
 
-如需要时间趋势、独立访客（UV）、来源域名、地区、设备与下载统计，可在 `wrangler.toml` 开启 Analytics Engine 绑定并配置只读查询 Token（三项齐全时启用，缺任一项则自动隐藏统计入口）：
+如需要时间趋势、独立访客（UV）、来源域名、地区、设备与下载统计，可在 `wrangler.toml` 同时开启 Analytics Engine 写入绑定和原生 Analytics SQL 查询绑定（两项齐全时启用，无需单独配置 API Token 或 Account ID；缺任一项则自动隐藏统计入口）：
 
 ```toml
 [[analytics_engine_datasets]]
 binding = "ANALYTICS"
 dataset = "artifacts_share_events"
 
-# 添加到现有的 [vars] 段中：
-CF_ACCOUNT_ID = "你的 Cloudflare Account ID"
-# ANALYTICS_DATASET = "artifacts_share_events"   # 可选，需与上方 dataset 一致
+[analytics]
+binding = "ANALYTICS_SQL"
+# remote = true   # 可选；消除 wrangler dev 提示（Analytics SQL 无本地模拟器，本地开发走远程代理）
+
+# 可选：添加到现有的 [vars] 段中，需与上方 dataset 一致
+# ANALYTICS_DATASET = "artifacts_share_events"
 ```
 
-```bash
-# 自定义 Token 只需最小权限：Account → Account Analytics: Read
-npx wrangler secret put CF_API_TOKEN
-```
+> Analytics SQL 绑定（Beta，所有 Cloudflare 计划可用）要求 Wrangler `>= 4.145.0`；本地离线 `npm run dev` 若不连接 Cloudflare，请先注释掉 `[analytics]`。
 
 启用后顶栏会出现 **统计**（`#/analytics`）全站分析页，每个 artifact 详情页也会提供按需展开的 **访问统计** 折叠卡片（保留近 90 天明细）；同时每次访客浏览将跳过 D1 `view_count` 写入，列表页与详情页的访问次数异步读取 Analytics Engine 的近 90 天统计（不含爬虫）。未配置时仍使用 D1 `view_count`（并自动过滤爬虫与预加载）。
 

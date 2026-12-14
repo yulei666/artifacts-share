@@ -13,10 +13,9 @@ export interface Env {
   /** Cloudflare Turnstile on the login page (both must be set to enable it). */
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
-  /** Cloudflare Workers Analytics Engine (ANALYTICS binding + account ID + read API token all required). */
+  /** Cloudflare Workers Analytics Engine (ANALYTICS write binding + ANALYTICS_SQL query binding both required). */
   ANALYTICS?: AnalyticsEngineDataset;
-  CF_ACCOUNT_ID?: string;
-  CF_API_TOKEN?: string;
+  ANALYTICS_SQL?: AnalyticsSQLBinding;
   /** Override the Analytics Engine dataset name (defaults to 'artifacts_share_events'). */
   ANALYTICS_DATASET?: string;
 }

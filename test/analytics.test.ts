@@ -40,6 +40,14 @@ async function flushAll() {
   await Promise.allSettled(copy);
 }
 
+function sqlResult<T extends Record<string, unknown>>(data: T[]): AnalyticsSQLResult<T> {
+  return {
+    data,
+    rows: data.length,
+    statistics: { elapsed_ms: 1, rows_read: data.length, bytes_read: 128 },
+  };
+}
+
 function makeAnalyticsEnv(overrides: Partial<Env> = {}) {
   const points: RecordedPoint[] = [];
   const dataset: AnalyticsEngineDataset = {
@@ -47,15 +55,18 @@ function makeAnalyticsEnv(overrides: Partial<Env> = {}) {
       points.push(dp ?? {});
     },
   };
+  const sqlQuery = vi.fn(async (_req: AnalyticsSQLQuery): Promise<AnalyticsSQLResult<any>> => sqlResult([]));
+  const analyticsSql: AnalyticsSQLBinding = {
+    query: sqlQuery as AnalyticsSQLBinding['query'],
+  };
   const testEnv: Env = {
     ...(env as unknown as Env),
     ANALYTICS: dataset,
-    CF_ACCOUNT_ID: 'acct-12345',
-    CF_API_TOKEN: 'cf-secret-token-xyz',
+    ANALYTICS_SQL: analyticsSql,
     ANALYTICS_DATASET: '',
     ...overrides,
   };
-  return { testEnv, points };
+  return { testEnv, points, sqlQuery };
 }
 
 function cookieFrom(res: Response, name: string): string {
@@ -154,12 +165,16 @@ afterEach(async () => {
 });
 
 describe('analytics config & helpers', () => {
-  it('gates analyticsEnabled on all three required config fields', () => {
+  it('gates analyticsEnabled on both ANALYTICS and ANALYTICS_SQL bindings', () => {
     const { testEnv } = makeAnalyticsEnv();
     expect(analyticsEnabled(testEnv)).toBe(true);
     expect(analyticsEnabled({ ...testEnv, ANALYTICS: undefined })).toBe(false);
-    expect(analyticsEnabled({ ...testEnv, CF_ACCOUNT_ID: '   ' })).toBe(false);
-    expect(analyticsEnabled({ ...testEnv, CF_API_TOKEN: '' })).toBe(false);
+    expect(analyticsEnabled({ ...testEnv, ANALYTICS_SQL: undefined })).toBe(false);
+    expect(analyticsEnabled({ ...testEnv, ANALYTICS_SQL: {} as unknown as AnalyticsSQLBinding })).toBe(false);
+    // Default Vitest env strips optional local wrangler.toml Analytics bindings for offline determinism.
+    expect((env as unknown as Env).ANALYTICS).toBeUndefined();
+    expect((env as unknown as Env).ANALYTICS_SQL).toBeUndefined();
+    expect(analyticsEnabled(env as unknown as Env)).toBe(false);
   });
 
   it('validates dataset names safely', () => {
@@ -221,12 +236,13 @@ describe('analytics config & helpers', () => {
 describe('analytics write paths', () => {
   it('writes no data points and reports disabled when config is incomplete', async () => {
     const a = await createArtifact('<h1>hi</h1>', 'text/html', '?visibility=public&title=Disabled');
-    const { testEnv, points } = makeAnalyticsEnv({ CF_API_TOKEN: '' });
+    const { testEnv, points } = makeAnalyticsEnv({ ANALYTICS_SQL: undefined });
 
     const me = await json(await api('/api/auth/me', { auth: 'session', env: testEnv }), 200);
     expect(me.analytics_enabled).toBe(false);
     expect(await json(await api('/api/v1/analytics', { env: testEnv }), 200)).toEqual({ enabled: false });
     expect(await json(await api(`/api/v1/artifacts/${a.id}/analytics`, { env: testEnv }), 200)).toEqual({ enabled: false });
+    expect(await json(await api(`/api/v1/analytics`, { env: { ...testEnv, ANALYTICS: undefined, ANALYTICS_SQL: makeAnalyticsEnv().testEnv.ANALYTICS_SQL } }), 200)).toEqual({ enabled: false });
 
     const res = await callWorker(testEnv, a.content_url, { headers: { 'user-agent': 'Mozilla/5.0 Chrome/120.0' } });
     expect(res.status).toBe(200);
@@ -535,78 +551,72 @@ describe('analytics read APIs', () => {
     expect((await api('/api/v1/artifacts/not-a-uuid/analytics', { env: testEnv })).status).toBe(404);
   });
 
-  it('queries Analytics Engine SQL API, backfills series, enriches top artifacts, and caches for 60s', async () => {
+  it('queries ANALYTICS_SQL binding with parameters, backfills series, enriches top artifacts, and caches for 60s', async () => {
     const form = new FormData();
     form.append('file', new File(['<h1>Top</h1>'], 'index.html'));
     form.append('file', new File(['# Guide'], 'docs/guide.md'));
     const folder = await json(await api('/api/v1/artifacts?visibility=public&title=TopFolder', { method: 'POST', body: form }), 201);
     await env.DB.prepare('UPDATE artifacts SET view_count = 42 WHERE id = ?').bind(folder.id).run();
 
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'custom_events' });
-    const queries: string[] = [];
-    const urls: string[] = [];
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'custom_events' });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const calls: Array<{ query: string; params: Record<string, AnalyticsSQLParameter> }> = [];
     const nowSec = Math.floor(Date.now() / 1000);
     const shift = 86400 + 480 * 60;
     const todayBucket = Math.floor((nowSec + shift) / 86400) * 86400 - shift;
 
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      urls.push(url);
-      const headers = new Headers(init?.headers);
-      expect(headers.get('authorization')).toBe('Bearer cf-secret-token-xyz');
-      const sql = String(init?.body ?? '');
-      queries.push(sql);
-      expect(sql).toContain('FROM custom_events');
-      expect(sql).toContain('FORMAT JSON');
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      calls.push({ query, params: p });
+      expect(query).not.toMatch(/\bFORMAT\b/i);
+      expect(query).not.toMatch(/\b(accountTag|zoneTag|_sample_interval)\b/i);
+      expect(query).toContain('timestamp >= $start');
+      expect(typeof p.start).toBe('string');
+      expect(String(p.start)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 
-      if (sql.includes('GROUP BY event') && !sql.includes('GROUP BY bucket_ts')) {
-        return Response.json({
-          data: [
-            { event: 'view', total: 25, uv: 10, no_ref: 11 },
-            { event: 'referral', total: 10, uv: 0, no_ref: 4 },
-            { event: 'download', total: 4, uv: 3, no_ref: 0 },
-          ],
-        });
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) {
+        return sqlResult([
+          { event: 'view', total: '25', uv: '10', no_ref: '11' },
+          { event: 'referral', total: 10, uv: 0, no_ref: 4 },
+          { event: 'download', total: '4', uv: '3', no_ref: '0' },
+        ]);
       }
-      if (sql.includes('GROUP BY bucket_ts, event')) {
-        return Response.json({
-          data: [
-            { bucket_ts: todayBucket, event: 'view', total: 15, uv: 7 },
-            { bucket_ts: todayBucket, event: 'download', total: 2, uv: 2 },
-          ],
-        });
+      if (query.includes('GROUP BY bucket_ts, event')) {
+        return sqlResult([
+          { bucket_ts: String(todayBucket), event: 'view', total: '15', uv: '7' },
+          { bucket_ts: todayBucket, event: 'download', total: 2, uv: 2 },
+        ]);
       }
-      if (sql.includes('blob3 AS code')) {
-        return Response.json({ data: [{ code: 'CN', views: 18 }, { code: 'US', views: 7 }] });
+      if (query.includes('blob3 AS code')) {
+        return sqlResult([{ code: 'CN', views: '18' }, { code: 'US', views: 7 }]);
       }
-      if (sql.includes('blob4 AS host')) {
-        return Response.json({ data: [{ host: 'github.com', hits: 10 }] });
+      if (query.includes('blob4 AS host')) {
+        return sqlResult([{ host: 'github.com', hits: '10' }]);
       }
-      if (sql.includes('blob5 AS device')) {
-        return Response.json({ data: [{ device: 'desktop', views: 20 }, { device: 'mobile', views: 5 }] });
+      if (query.includes('blob5 AS device')) {
+        return sqlResult([{ device: 'desktop', views: 20 }, { device: 'mobile', views: '5' }]);
       }
-      if (sql.includes('blob6 AS path')) {
-        return Response.json({ data: [{ path: 'docs/guide.md', views: 15 }, { path: 'index.html', views: 10 }] });
+      if (query.includes('blob6 AS path')) {
+        return sqlResult([{ path: 'docs/guide.md', views: 15 }, { path: 'index.html', views: 10 }]);
       }
-      if (sql.includes('index1 AS id') && sql.includes('index1 IN')) {
-        return Response.json({ data: [{ id: folder.id, views: 42 }] });
+      if (query.includes('index1 AS id') && query.includes('index1 IN')) {
+        return sqlResult([{ id: folder.id, views: '42' }]);
       }
-      if (sql.includes('index1 AS id')) {
-        return Response.json({
-          data: [
-            { id: folder.id, views: 25, visitors: 10 },
-            { id: '11111111-1111-4111-8111-111111111111', views: 3, visitors: 2 },
-          ],
-        });
+      if (query.includes('index1 AS id')) {
+        return sqlResult([
+          { id: folder.id, views: '25', visitors: '10' },
+          { id: '11111111-1111-4111-8111-111111111111', views: 3, visitors: 2 },
+        ]);
       }
-      if (sql.startsWith('SELECT SUM(_sample_interval) AS total FROM')) {
-        return Response.json({ data: [{ total: 42 }] });
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) {
+        return sqlResult([{ total: '42' }]);
       }
-      return Response.json({ data: [] });
+      return sqlResult([]);
     });
 
     // Per-artifact folder query (with session auth, tz=480, bots=0)
     const detailRes = await json(await api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=480&bots=0`, { auth: 'session', env: testEnv }), 200);
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(detailRes.enabled).toBe(true);
     expect(detailRes.range).toBe('7d');
     expect(detailRes.bucket).toBe('day');
@@ -623,36 +633,38 @@ describe('analytics read APIs', () => {
       { path: 'docs/guide.md', views: 15 },
       { path: 'index.html', views: 10 },
     ]);
-    const rangeQueries = (list: string[]) => list.filter((q) => !q.startsWith('SELECT SUM(_sample_interval) AS total FROM') && !q.includes('index1 IN ('));
-    expect(queries.every((q) => q.includes(`index1 = '${folder.id}'`) || q.includes(`index1 IN ('${folder.id}')`))).toBe(true);
-    expect(queries.every((q) => q.includes("blob5 NOT IN ('bot', 'cli')"))).toBe(true);
-    expect(rangeQueries(queries).every((q) => q.includes(`timestamp >= toDateTime(${detailRes.series[0].ts})`))).toBe(true);
-    expect(queries.some((q) => q.includes(`toUInt32(timestamp) + ${shift}`))).toBe(true);
-    expect(queries.some((q) => q.includes(`blob4 != '${INTERNAL_REFERER}'`) && q.includes('AS hits'))).toBe(true);
-    expect(urls.every((u) => u === 'https://api.cloudflare.com/client/v4/accounts/acct-12345/analytics_engine/sql')).toBe(true);
+    const rangeCalls = (list: typeof calls) => list.filter((c) => !c.query.startsWith('SELECT COUNT(*) AS total FROM') && !c.query.includes('index1 IN ('));
+    expect(calls.every((c) => c.query.includes('FROM events.analyticsEngine."custom_events"'))).toBe(true);
+    expect(calls.every((c) => (c.query.includes('index1 = $id') && c.params.id === folder.id) || (c.query.includes('index1 IN ($id0)') && c.params.id0 === folder.id))).toBe(true);
+    expect(calls.every((c) => c.query.includes("blob5 NOT IN ('bot', 'cli')"))).toBe(true);
+    expect(rangeCalls(calls).every((c) => c.params.start === new Date(detailRes.series[0].ts * 1000).toISOString())).toBe(true);
+    expect(calls.some((c) => c.query.includes(`intDiv(toUnixTimestamp(timestamp) + ${shift}, 86400) * 86400 - ${shift} AS bucket_ts`))).toBe(true);
+    expect(calls.some((c) => c.query.includes("countIf(blob4 = '') AS no_ref"))).toBe(true);
+    expect(calls.some((c) => c.query.includes('blob4 != $internalRef') && c.params.internalRef === INTERNAL_REFERER && c.query.includes('AS hits'))).toBe(true);
 
-    // Cached repeat call -> no new upstream fetch calls
-    const beforeCount = fetchMock.mock.calls.length;
+    // Cached repeat call -> no new binding query calls
+    const beforeCount = sqlQuery.mock.calls.length;
     const cachedRes = await json(await api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=480&bots=0`, { env: testEnv }), 200);
     expect(cachedRes).toEqual(detailRes);
-    expect(fetchMock.mock.calls.length).toBe(beforeCount);
+    expect(sqlQuery.mock.calls.length).toBe(beforeCount);
 
     // Site-wide query with bots=1 and range=24h -> enriches top_artifacts from D1 (purged keeps kind/visibility null)
-    queries.length = 0;
+    calls.length = 0;
     const siteRes = await json(await api('/api/v1/analytics?range=24h&tz=0&bots=1', { env: testEnv }), 200);
     expect(siteRes.bucket).toBe('hour');
     expect(siteRes.series).toHaveLength(24);
-    expect(rangeQueries(queries).every((q) => q.includes(`timestamp >= toDateTime(${siteRes.series[0].ts})`))).toBe(true);
+    expect(rangeCalls(calls).every((c) => c.params.start === new Date(siteRes.series[0].ts * 1000).toISOString())).toBe(true);
+    expect(calls.every((c) => !('id' in c.params))).toBe(true);
     expect(siteRes.totals.views_90d).toBe(42);
     expect(siteRes.top_artifacts).toEqual([
       { id: folder.id, title: 'TopFolder', kind: 'folder', visibility: 'public', deleted: false, views: 25, visitors: 10 },
       { id: '11111111-1111-4111-8111-111111111111', title: '', kind: null, visibility: null, deleted: true, views: 3, visitors: 2 },
     ]);
-    expect(queries.every((q) => !q.includes("blob5 NOT IN ('bot', 'cli')"))).toBe(true);
+    expect(calls.every((c) => !c.query.includes("blob5 NOT IN ('bot', 'cli')"))).toBe(true);
 
     // Negative tz=-300 bucket alignment and concurrent in-flight deduplication
-    queries.length = 0;
-    const beforeDedupCount = fetchMock.mock.calls.length;
+    calls.length = 0;
+    const beforeDedupCount = sqlQuery.mock.calls.length;
     const [rA, rB] = await Promise.all([
       api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=-300&bots=0`, { env: testEnv }),
       api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=-300&bots=0`, { env: testEnv }),
@@ -660,62 +672,60 @@ describe('analytics read APIs', () => {
     const negTzRes = await json(rA, 200);
     expect(await json(rB, 200)).toEqual(negTzRes);
     expect(negTzRes.totals.views_90d).toBe(42);
-    expect(fetchMock.mock.calls.length - beforeDedupCount).toBe(6); // deduplicated into 6 range queries; views_90d reused from per-ID viewsCache
-    expect(rangeQueries(queries).every((q) => q.includes(`timestamp >= toDateTime(${negTzRes.series[0].ts})`))).toBe(true);
-    expect(queries.some((q) => q.includes(`toUInt32(timestamp) + ${86400 - 300 * 60}`))).toBe(true);
+    expect(sqlQuery.mock.calls.length - beforeDedupCount).toBe(6); // deduplicated into 6 range queries; views_90d reused from per-ID viewsCache
+    expect(rangeCalls(calls).every((c) => c.params.start === new Date(negTzRes.series[0].ts * 1000).toISOString())).toBe(true);
+    expect(calls.some((c) => c.query.includes(`toUnixTimestamp(timestamp) + ${86400 - 300 * 60}`))).toBe(true);
 
-    // Changing artifact.kind or CF_ACCOUNT_ID does not reuse stale cache entry
+    // Changing artifact.kind or ANALYTICS_DATASET does not reuse stale cache entry
     await json(await api(`/api/v1/artifacts/${folder.id}/content`, { method: 'PUT', headers: { 'content-type': 'text/html' }, body: '<p>single</p>' }), 200);
-    const afterKindCount = fetchMock.mock.calls.length;
+    const afterKindCount = sqlQuery.mock.calls.length;
     const afterKindChange = await json(await api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=480&bots=0`, { env: testEnv }), 200);
     expect(afterKindChange.paths).toBeUndefined();
-    expect(fetchMock.mock.calls.length).toBeGreaterThan(afterKindCount);
+    expect(sqlQuery.mock.calls.length).toBeGreaterThan(afterKindCount);
 
-    const beforeAcctCount = fetchMock.mock.calls.length;
-    const otherAcctRes = await api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=480&bots=0`, {
-      env: { ...testEnv, CF_ACCOUNT_ID: 'acct-other' },
+    calls.length = 0;
+    const beforeDatasetCount = sqlQuery.mock.calls.length;
+    const otherDsRes = await api(`/api/v1/artifacts/${folder.id}/analytics?range=7d&tz=480&bots=0`, {
+      env: { ...testEnv, ANALYTICS_DATASET: 'other_events' },
     });
-    expect(otherAcctRes.status).toBe(200);
-    await otherAcctRes.arrayBuffer();
-    expect(fetchMock.mock.calls.length).toBeGreaterThan(beforeAcctCount);
-    expect(urls).toContain('https://api.cloudflare.com/client/v4/accounts/acct-other/analytics_engine/sql');
+    expect(otherDsRes.status).toBe(200);
+    await otherDsRes.arrayBuffer();
+    expect(sqlQuery.mock.calls.length).toBeGreaterThan(beforeDatasetCount);
+    expect(calls.every((c) => c.query.includes('FROM events.analyticsEngine."other_events"'))).toBe(true);
   });
 
-  it('reports dataset_missing without caching, rejects SQL errors as 502, and does not leak token', async () => {
+  it('reports dataset_missing without caching, retries retryable errors, and rejects non-retryable SQL errors as 502', async () => {
     const a = await createArtifact('<p>x</p>', 'text/html', '?visibility=public');
-    const { testEnv } = makeAnalyticsEnv();
+    const { testEnv, sqlQuery } = makeAnalyticsEnv();
 
     // Multi-page external landing via /s/:pid (no_ref = 0 on both view and referral) => direct = 0
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      if (sql.includes('GROUP BY event') && !sql.includes('GROUP BY bucket_ts')) {
-        return Response.json({
-          data: [
-            { event: 'view', total: 5, uv: 1, no_ref: 0 },
-            { event: 'referral', total: 1, uv: 0, no_ref: 0 },
-          ],
-        });
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (query.startsWith('SELECT 1 AS ok FROM')) return sqlResult([{ ok: 1 }]);
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) {
+        return sqlResult([
+          { event: 'view', total: 5, uv: 1, no_ref: 0 },
+          { event: 'referral', total: 1, uv: 0, no_ref: 0 },
+        ]);
       }
-      if (sql.includes('blob4 AS host')) return Response.json({ data: [{ host: 'github.com', hits: 1 }] });
-      return Response.json({ data: [] });
+      if (query.includes('blob4 AS host')) return sqlResult([{ host: 'github.com', hits: 1 }]);
+      return sqlResult([]);
     });
     const noInflatedDirect = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=7d`, { env: testEnv }), 200);
     expect(noInflatedDirect.referrers).toEqual([{ host: 'github.com', count: 1 }]);
+    expect(noInflatedDirect.dataset_missing).toBeUndefined();
 
     // Both direct /s/:pid landings (no_ref=2 on referral) and direct top-level content visits (no_ref=3 on view) sum cleanly even with external referrals present
     clearAnalyticsCache();
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      if (sql.includes('GROUP BY event') && !sql.includes('GROUP BY bucket_ts')) {
-        return Response.json({
-          data: [
-            { event: 'view', total: 10, uv: 6, no_ref: 3 },
-            { event: 'referral', total: 6, uv: 0, no_ref: 2 },
-          ],
-        });
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (query.startsWith('SELECT 1 AS ok FROM')) return sqlResult([{ ok: 1 }]);
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) {
+        return sqlResult([
+          { event: 'view', total: 10, uv: 6, no_ref: 3 },
+          { event: 'referral', total: 6, uv: 0, no_ref: 2 },
+        ]);
       }
-      if (sql.includes('blob4 AS host')) return Response.json({ data: [{ host: 'github.com', hits: 4 }] });
-      return Response.json({ data: [] });
+      if (query.includes('blob4 AS host')) return sqlResult([{ host: 'github.com', hits: 4 }]);
+      return sqlResult([]);
     });
     const combinedDirect = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=7d`, { env: testEnv }), 200);
     expect(combinedDirect.referrers).toEqual([
@@ -723,40 +733,135 @@ describe('analytics read APIs', () => {
       { host: 'github.com', count: 4 },
     ]);
 
+    // Real production ANALYTICS_SQL behavior: unwritten/misconfigured dataset returns 0 rows (no throw);
+    // existence probe `SELECT 1 AS ok ... LIMIT 1` returning [] triggers dataset_missing without caching.
     clearAnalyticsCache();
-    const missingSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response('Table default.artifacts_share_events does not exist', { status: 400 }),
-    );
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) return sqlResult([{ total: 0 }]);
+      return sqlResult([]);
+    });
+    const probeMissing = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
+    expect(probeMissing.enabled).toBe(true);
+    expect(probeMissing.dataset_missing).toBe(true);
+    expect(probeMissing.totals.views).toBe(0);
+    expect(probeMissing.series).toHaveLength(30);
+    expect(sqlQuery.mock.calls.some(([req]) => req.query === 'SELECT 1 AS ok FROM events.analyticsEngine."artifacts_share_events" WHERE timestamp >= $start LIMIT 1')).toBe(true);
+    const probeMissingCalls = sqlQuery.mock.calls.length;
+    // Must not be cached in queryCache or viewsCache
+    await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
+    expect(sqlQuery.mock.calls.length).toBe(probeMissingCalls * 2);
+
+    // Existing dataset (probe returns [{ ok: 1 }]) with an artifact that genuinely has 0 traffic:
+    // omits dataset_missing and caches normally.
+    clearAnalyticsCache();
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (query.startsWith('SELECT 1 AS ok FROM')) return sqlResult([{ ok: 1 }]);
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) return sqlResult([{ total: 0 }]);
+      return sqlResult([]);
+    });
+    const existingZero = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
+    expect(existingZero.enabled).toBe(true);
+    expect(existingZero.dataset_missing).toBeUndefined();
+    expect(existingZero.totals.views).toBe(0);
+    const existingZeroCalls = sqlQuery.mock.calls.length;
+    // Cached repeat call incurs 0 SQL queries
+    await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
+    expect(sqlQuery.mock.calls.length).toBe(existingZeroCalls);
+
+    // Defensive error fallback: non-retryable unknown dataset error -> dataset_missing without retrying or caching
+    clearAnalyticsCache();
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async () => {
+      throw Object.assign(new Error('Unknown dataset events.analyticsEngine."artifacts_share_events"'), { retryable: false });
+    });
     const emptyRes = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
     expect(emptyRes.enabled).toBe(true);
     expect(emptyRes.dataset_missing).toBe(true);
     expect(emptyRes.series).toHaveLength(30);
     expect(emptyRes.totals.views).toBe(0);
     expect(emptyRes.countries).toEqual([]);
+    const callsAfterMissing = sqlQuery.mock.calls.length;
+    expect(callsAfterMissing).toBe(6); // 5 range queries + 1 views_90d query, zero retries
 
-    // dataset_missing must NOT be cached: a subsequent query hits fetch() again.
-    const callsAfterMissing = missingSpy.mock.calls.length;
+    // dataset_missing must NOT be cached: a subsequent query hits ANALYTICS_SQL.query() again.
     await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv }), 200);
-    expect(missingSpy.mock.calls.length).toBeGreaterThan(callsAfterMissing);
+    expect(sqlQuery.mock.calls.length).toBe(callsAfterMissing * 2);
 
-    // SQL column/syntax errors mentioning "not found" without dataset missing pattern must return 502 (not zeros).
-    missingSpy.mockImplementation(async () => new Response('column blob99 not found', { status: 400 }));
+    // SQL column/syntax errors mentioning "not found" without dataset boundary match must return 502, log truncated msg, and not leak raw text.
+    const errLogSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    sqlQuery.mockReset();
+    const longErrMsg = `column blob99 not found (internal-debug-marker) ${'x'.repeat(600)}`;
+    sqlQuery.mockImplementation(async () => {
+      throw Object.assign(new Error(longErrMsg), { retryable: false });
+    });
     const sqlErrRes = await api(`/api/v1/artifacts/${a.id}/analytics?range=30d`, { env: testEnv });
     expect(sqlErrRes.status).toBe(502);
-    expect(await sqlErrRes.text()).toContain('analytics_upstream_error');
+    const sqlErrBody = await sqlErrRes.text();
+    expect(sqlErrBody).toContain('analytics_upstream_error');
+    expect(sqlErrBody).not.toContain('internal-debug-marker');
+    expect(errLogSpy).toHaveBeenCalledWith('analytics sql failed', longErrMsg.slice(0, 500));
+    expect(sqlQuery.mock.calls.length).toBeLessThanOrEqual(6); // no retries on non-retryable errors
 
+    // Substring collision on dataset name (e.g. other_artifacts_share_events_2) must NOT trigger dataset_missing
     clearAnalyticsCache();
-    const errSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('Unauthorized', { status: 403 }));
-    const failRes = await api('/api/v1/analytics?range=90d', { env: testEnv });
-    expect(failRes.status).toBe(502);
-    const bodyText = await failRes.text();
-    expect(bodyText).toContain('analytics_upstream_error');
-    expect(bodyText).not.toContain('cf-secret-token-xyz');
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async () => {
+      throw Object.assign(new Error('Table other_artifacts_share_events_2 does not exist'), { retryable: false });
+    });
+    expect((await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv })).status).toBe(502);
 
-    // Upstream 5xx/403 must not be cached.
-    errSpy.mockImplementation(async () => Response.json({ data: [] }));
+    // Transient retryable error (e.g. 429/503) retries and succeeds
+    clearAnalyticsCache();
+    sqlQuery.mockReset();
+    const failOnce = new Set<string>();
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (!failOnce.has(query)) {
+        failOnce.add(query);
+        throw Object.assign(new Error('429 Too Many Requests'), { retryable: true });
+      }
+      if (query.includes('index1 IN (')) {
+        return sqlResult([{ id: a.id, views: 8 }]);
+      }
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) {
+        return sqlResult([{ event: 'view', total: 8, uv: 3, no_ref: 8 }]);
+      }
+      return sqlResult([]);
+    });
+    const retriedOk = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=7d`, { env: testEnv }), 200);
+    expect(retriedOk.totals.views).toBe(8);
+    expect(retriedOk.totals.views_90d).toBe(8);
+    expect(sqlQuery.mock.calls.length).toBe(12); // each of the 6 queries failed once and succeeded on retry; active artifact skips existence probe
+
+    // Persistent retryable error exhausts retries -> 502 (even if message mentions dataset), not cached
+    clearAnalyticsCache();
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async () => {
+      throw Object.assign(new Error('artifacts_share_events does not exist (temporary 503)'), { retryable: true });
+    });
+    const retryExhausted = await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv });
+    expect(retryExhausted.status).toBe(502);
+    const retryBody = await retryExhausted.text();
+    expect(retryBody).toContain('analytics_upstream_error');
+    expect(retryBody).not.toContain('temporary 503');
+    expect(sqlQuery).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
+
+    // Upstream 502 error must not be cached; subsequent healthy response succeeds.
+    sqlQuery.mockImplementation(async ({ query }) => {
+      if (query.startsWith('SELECT 1 AS ok FROM')) return sqlResult([{ ok: 1 }]);
+      return sqlResult([]);
+    });
     const recovered = await json(await api('/api/v1/analytics?range=90d', { env: testEnv }), 200);
     expect(recovered.series).toHaveLength(90);
+    expect(recovered.dataset_missing).toBeUndefined();
+
+    // Malformed binding result -> 502
+    clearAnalyticsCache();
+    sqlQuery.mockImplementationOnce(async () => ({ data: null } as unknown as AnalyticsSQLResult<any>));
+    const malformed = await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv });
+    expect(malformed.status).toBe(502);
+    expect(await malformed.text()).toContain('analytics_upstream_error');
 
     // Invalid dataset name returns 500 invalid_analytics_config
     const badDsRes = await api('/api/v1/analytics', { env: { ...testEnv, ANALYTICS_DATASET: 'bad-name;drop' } });
@@ -819,26 +924,31 @@ describe('analytics read APIs', () => {
   it('serves batch 90-day view counts via /api/v1/analytics/views with auth, validation, dedup, caching, and error handling', async () => {
     const a = await createArtifact('<p>a</p>', 'text/html', '?visibility=public&title=A');
     const b = await createArtifact('<p>b</p>', 'text/html', '?visibility=public&title=B');
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'views_ds' });
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'views_ds' });
 
     // Requires authentication
     expect((await api(`/api/v1/analytics/views?ids=${a.id}`, { auth: 'none', env: testEnv })).status).toBe(401);
 
-    // Disabled when WAE config is incomplete
-    expect(await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: { ...testEnv, CF_API_TOKEN: '' } }), 200)).toEqual({ enabled: false });
+    // Disabled when WAE bindings are incomplete
+    expect(await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: { ...testEnv, ANALYTICS_SQL: undefined } }), 200)).toEqual({ enabled: false });
+    expect(await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: { ...testEnv, ANALYTICS: undefined } }), 200)).toEqual({ enabled: false });
 
     // Validation: empty ids returns empty map without upstream query; invalid UUID or >100 IDs return 400
-    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      expect(sql).toContain('FROM views_ds');
-      expect(sql).toContain("blob1 = 'view'");
-      expect(sql).toContain("blob5 NOT IN ('bot', 'cli')");
-      expect(sql).toContain(`index1 IN ('${[a.id, b.id].sort().join("', '")}')`);
-      return Response.json({ data: [{ id: a.id, views: 19 }] });
+    const sortedIds = [a.id, b.id].sort();
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      expect(query).toContain('FROM events.analyticsEngine."views_ds"');
+      expect(query).toContain("blob1 = 'view'");
+      expect(query).toContain("blob5 NOT IN ('bot', 'cli')");
+      expect(query).toContain('index1 IN ($id0, $id1)');
+      expect(p.id0).toBe(sortedIds[0]);
+      expect(p.id1).toBe(sortedIds[1]);
+      expect(String(p.start)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      return sqlResult([{ id: a.id, views: '19' }]);
     });
 
     expect(await json(await api('/api/v1/analytics/views', { env: testEnv }), 200)).toEqual({ enabled: true, window_days: 90, views: {} });
-    expect(spy).not.toHaveBeenCalled();
+    expect(sqlQuery).not.toHaveBeenCalled();
 
     expect((await api('/api/v1/analytics/views?ids=not-a-uuid', { env: testEnv })).status).toBe(400);
     const tooMany = Array.from({ length: 101 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`).join(',');
@@ -852,40 +962,44 @@ describe('analytics read APIs', () => {
     const r1 = await json(p1, 200);
     expect(r1).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 19, [b.id]: 0 } });
     expect(await json(p2, 200)).toEqual(r1);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sqlQuery).toHaveBeenCalledTimes(1);
 
     const r3 = await json(await api(`/api/v1/analytics/views?ids=${a.id},${b.id}`, { env: testEnv }), 200);
     expect(r3).toEqual(r1);
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sqlQuery).toHaveBeenCalledTimes(1);
 
     // range=90d in queryAnalytics still runs rolling views_90d query consistently via queryAnalyticsViews when bots=0.
     clearAnalyticsCache();
-    const ninetySqls: string[] = [];
-    spy.mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      ninetySqls.push(sql);
-      if (sql.includes('index1 IN (')) return Response.json({ data: [{ id: a.id, views: 50 }] });
-      if (sql.includes('GROUP BY event') && !sql.includes('GROUP BY bucket_ts')) return Response.json({ data: [{ event: 'view', total: 30, uv: 10, no_ref: 0 }] });
-      return Response.json({ data: [] });
+    const ninetyCalls: Array<{ query: string; params: Record<string, AnalyticsSQLParameter> }> = [];
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      ninetyCalls.push({ query, params: p });
+      if (query.includes('index1 IN (')) return sqlResult([{ id: a.id, views: 50 }]);
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) return sqlResult([{ event: 'view', total: 30, uv: 10, no_ref: 0 }]);
+      return sqlResult([]);
     });
     const ninety = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=90d&tz=480&bots=0`, { env: testEnv }), 200);
     expect(ninety.totals.views_90d).toBe(50);
-    expect(ninetySqls.some((s) => s.includes(`index1 IN ('${a.id}')`))).toBe(true);
+    expect(ninetyCalls.some((c) => c.query.includes('index1 IN ($id0)') && c.params.id0 === a.id)).toBe(true);
 
     // dataset_missing returns zeros without caching
     clearAnalyticsCache();
-    spy.mockImplementation(async () => new Response('Table views_ds does not exist', { status: 400 }));
+    sqlQuery.mockImplementation(async () => {
+      throw Object.assign(new Error('Table views_ds does not exist'), { retryable: false });
+    });
     const missing = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
     expect(missing).toEqual({ enabled: true, dataset_missing: true, window_days: 90, views: { [a.id]: 0 } });
-    const callsAfterMissing = spy.mock.calls.length;
+    const callsAfterMissing = sqlQuery.mock.calls.length;
     await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
-    expect(spy.mock.calls.length).toBe(callsAfterMissing + 1);
+    expect(sqlQuery.mock.calls.length).toBe(callsAfterMissing + 1);
 
     // Upstream 502 error is not cached
     clearAnalyticsCache();
-    spy.mockImplementationOnce(async () => new Response('Upstream error', { status: 500 }));
+    sqlQuery.mockImplementationOnce(async () => {
+      throw new Error('Upstream error');
+    });
     expect((await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv })).status).toBe(502);
-    spy.mockImplementationOnce(async () => Response.json({ data: [{ id: a.id, views: 7 }] }));
+    sqlQuery.mockImplementationOnce(async () => sqlResult([{ id: a.id, views: 7 }]));
     expect(await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200)).toEqual({
       enabled: true,
       window_days: 90,
@@ -897,52 +1011,59 @@ describe('analytics read APIs', () => {
     const a = await createArtifact('<p>a</p>', 'text/html', '?visibility=public&title=PerIdA');
     const b = await createArtifact('<p>b</p>', 'text/html', '?visibility=public&title=PerIdB');
     const c = await createArtifact('<p>c</p>', 'text/html', '?visibility=public&title=PerIdC');
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'per_id_ds' });
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'per_id_ds' });
 
     const counts: Record<string, number> = { [a.id]: 11, [b.id]: 22, [c.id]: 33 };
-    const sqls: string[] = [];
-    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      sqls.push(sql);
+    const calls: Array<{ query: string; params: Record<string, AnalyticsSQLParameter> }> = [];
+    const idsInParams = (p: Record<string, AnalyticsSQLParameter>) =>
+      Object.entries(p)
+        .filter(([k]) => /^id\d+$/.test(k))
+        .map(([, v]) => String(v));
+
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      calls.push({ query, params: p });
+      const requested = new Set(idsInParams(p));
       const data = Object.entries(counts)
-        .filter(([id]) => sql.includes(`'${id}'`))
+        .filter(([id]) => requested.has(id))
         .map(([id, views]) => ({ id, views }));
-      return Response.json({ data });
+      return sqlResult(data);
     });
 
     // 1. Prime [a, b]
     const r1 = await json(await api(`/api/v1/analytics/views?ids=${a.id},${b.id}`, { env: testEnv }), 200);
     expect(r1).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 11, [b.id]: 22 } });
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sqlQuery).toHaveBeenCalledTimes(1);
 
-    // 2. Subset [a] -> 0 upstream fetches
+    // 2. Subset [a] -> 0 upstream queries
     const r2 = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
     expect(r2).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 11 } });
-    expect(spy).toHaveBeenCalledTimes(1);
+    expect(sqlQuery).toHaveBeenCalledTimes(1);
 
     // 3. Partial hit [a, c] -> only c queried
     const r3 = await json(await api(`/api/v1/analytics/views?ids=${a.id},${c.id}`, { env: testEnv }), 200);
     expect(r3).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 11, [c.id]: 33 } });
-    expect(spy).toHaveBeenCalledTimes(2);
-    expect(sqls[1]).toContain(`index1 IN ('${c.id}')`);
-    expect(sqls[1]).not.toContain(a.id);
+    expect(sqlQuery).toHaveBeenCalledTimes(2);
+    expect(calls[1].query).toContain('index1 IN ($id0)');
+    expect(idsInParams(calls[1].params)).toEqual([c.id]);
 
     // 4. Overlapping concurrent in-flight calls: [a, b] and [b, c] coalesce b without double-querying it
     clearAnalyticsCache();
-    sqls.length = 0;
-    spy.mockClear();
+    calls.length = 0;
+    sqlQuery.mockClear();
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
-    spy.mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      sqls.push(sql);
-      if (sqls.length === 1) await firstGate;
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      calls.push({ query, params: p });
+      if (calls.length === 1) await firstGate;
+      const requested = new Set(idsInParams(p));
       const data = Object.entries(counts)
-        .filter(([id]) => sql.includes(`'${id}'`))
+        .filter(([id]) => requested.has(id))
         .map(([id, views]) => ({ id, views }));
-      return Response.json({ data });
+      return sqlResult(data);
     });
 
     const p1 = api(`/api/v1/analytics/views?ids=${a.id},${b.id}`, { env: testEnv });
@@ -951,31 +1072,31 @@ describe('analytics read APIs', () => {
     const [res1, res2] = await Promise.all([p1, p2]);
     expect(await json(res1, 200)).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 11, [b.id]: 22 } });
     expect(await json(res2, 200)).toEqual({ enabled: true, window_days: 90, views: { [b.id]: 22, [c.id]: 33 } });
-    expect(spy).toHaveBeenCalledTimes(2);
-    expect(sqls[1]).toContain(`index1 IN ('${c.id}')`);
-    expect(sqls[1]).not.toContain(b.id);
+    expect(sqlQuery).toHaveBeenCalledTimes(2);
+    expect(calls[1].query).toContain('index1 IN ($id0)');
+    expect(idsInParams(calls[1].params)).toEqual([c.id]);
   });
 
   it('reuses list viewsCache on detail when bots=0, isolates bots=1, and caches site views_90d across range/tz', async () => {
     const a = await createArtifact('<p>detail</p>', 'text/html', '?visibility=public&title=ReuseDetail');
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'reuse_ds' });
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'reuse_ds' });
 
     const sqls: string[] = [];
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      const sql = String(init?.body ?? '');
-      sqls.push(sql);
-      if (sql.includes('index1 IN (')) {
-        return Response.json({ data: [{ id: a.id, views: 77 }] });
+    sqlQuery.mockImplementation(async ({ query, params }) => {
+      const p = (params ?? {}) as Record<string, AnalyticsSQLParameter>;
+      sqls.push(query);
+      if (query.includes('index1 IN (')) {
+        return sqlResult([{ id: a.id, views: 77 }]);
       }
-      if (sql.startsWith('SELECT SUM(_sample_interval) AS total FROM')) {
-        const isBots = !sql.includes("blob5 NOT IN ('bot', 'cli')");
-        const isSite = !sql.includes(`index1 = '${a.id}'`);
-        return Response.json({ data: [{ total: isSite ? (isBots ? 555 : 444) : 99 }] });
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) {
+        const isBots = !query.includes("blob5 NOT IN ('bot', 'cli')");
+        const isSite = !query.includes('index1 = $id') || p.id !== a.id;
+        return sqlResult([{ total: isSite ? (isBots ? 555 : 444) : 99 }]);
       }
-      if (sql.includes('GROUP BY event') && !sql.includes('GROUP BY bucket_ts')) {
-        return Response.json({ data: [{ event: 'view', total: 10, uv: 5, no_ref: 0 }] });
+      if (query.includes('GROUP BY event') && !query.includes('GROUP BY bucket_ts')) {
+        return sqlResult([{ event: 'view', total: 10, uv: 5, no_ref: 0 }]);
       }
-      return Response.json({ data: [] });
+      return sqlResult([]);
     });
 
     // List page warms per-ID viewsCache for a.id
@@ -988,89 +1109,141 @@ describe('analytics read APIs', () => {
     const detailNoBots = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=7d&tz=0&bots=0`, { env: testEnv }), 200);
     expect(detailNoBots.totals.views_90d).toBe(77);
     expect(sqls).toHaveLength(5);
-    expect(sqls.some((s) => s.includes('index1 IN (') || s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toBe(false);
+    expect(sqls.some((s) => s.includes('index1 IN (') || s.startsWith('SELECT COUNT(*) AS total FROM'))).toBe(false);
 
     // Detail page (bots=1) must NOT reuse bot-excluded viewsCache
     sqls.length = 0;
     const detailBots = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=7d&tz=0&bots=1`, { env: testEnv }), 200);
     expect(detailBots.totals.views_90d).toBe(99);
     expect(sqls).toHaveLength(6);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
 
     // Detail page (bots=1) with different range reuses independent views_90d cache
     sqls.length = 0;
     const detailBots24h = await json(await api(`/api/v1/artifacts/${a.id}/analytics?range=24h&tz=480&bots=1`, { env: testEnv }), 200);
     expect(detailBots24h.totals.views_90d).toBe(99);
     expect(sqls).toHaveLength(5);
-    expect(sqls.some((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toBe(false);
+    expect(sqls.some((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toBe(false);
 
     // Site-wide analytics caches views_90d independently across range and tz switches
     sqls.length = 0;
     const site7d = await json(await api('/api/v1/analytics?range=7d&tz=0&bots=0', { env: testEnv }), 200);
     expect(site7d.totals.views_90d).toBe(444);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
 
     sqls.length = 0;
     const site24h = await json(await api('/api/v1/analytics?range=24h&tz=480&bots=0', { env: testEnv }), 200);
     expect(site24h.totals.views_90d).toBe(444);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(0);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(0);
 
     // Switching bots=1 on site-wide uses a distinct views_90d cache key
     sqls.length = 0;
     const siteBots = await json(await api('/api/v1/analytics?range=24h&tz=480&bots=1', { env: testEnv }), 200);
     expect(siteBots.totals.views_90d).toBe(555);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
   });
 
-  it('caps concurrent outbound WAE fetches to at most 6 on uncached site-wide queryAnalytics', async () => {
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'conc_ds' });
+  it('caps concurrent ANALYTICS_SQL queries to at most 6 on uncached site-wide queryAnalytics', async () => {
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'conc_ds' });
     let inFlightCount = 0;
     let maxInFlight = 0;
     let totalCalls = 0;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    sqlQuery.mockImplementation(async ({ query }) => {
       totalCalls++;
       inFlightCount++;
       if (inFlightCount > maxInFlight) maxInFlight = inFlightCount;
       await new Promise((r) => setTimeout(r, 10));
       inFlightCount--;
-      return Response.json({ data: [] });
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) return sqlResult([{ total: 1 }]);
+      return sqlResult([]);
     });
 
     const res = await json(await api('/api/v1/analytics?range=7d&tz=0&bots=0', { env: testEnv }), 200);
     expect(res.enabled).toBe(true);
-    expect(totalCalls).toBe(7);
+    expect(totalCalls).toBe(7); // active site incurs 0 extra existence-probe queries
     expect(maxInFlight).toBe(6);
   });
 
-  it('does not cache zeros in viewsCache or independent views_90d cache when dataset is missing', async () => {
+  it('does not cache zeros in viewsCache or independent views_90d cache when dataset is missing (both empty-probe and error paths)', async () => {
     const a = await createArtifact('<p>m1</p>', 'text/html', '?visibility=public&title=Miss1');
     const b = await createArtifact('<p>m2</p>', 'text/html', '?visibility=public&title=Miss2');
-    const { testEnv } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'missing_ds' });
+    const { testEnv, sqlQuery } = makeAnalyticsEnv({ ANALYTICS_DATASET: 'missing_ds' });
 
+    // 1. Production empty-result + existence probe returning 0 rows -> dataset_missing: true, never cached
     const sqls: string[] = [];
-    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-      sqls.push(String(init?.body ?? ''));
-      return new Response('Table missing_ds does not exist', { status: 400 });
+    sqlQuery.mockImplementation(async ({ query }) => {
+      sqls.push(query);
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) return sqlResult([{ total: 0 }]);
+      return sqlResult([]);
     });
 
-    // Per-ID viewsCache must not cache zeros on dataset_missing
+    const pv1 = await json(await api(`/api/v1/analytics/views?ids=${a.id},${b.id}`, { env: testEnv }), 200);
+    expect(pv1).toEqual({ enabled: true, dataset_missing: true, window_days: 90, views: { [a.id]: 0, [b.id]: 0 } });
+    expect(sqls.filter((s) => s.startsWith('SELECT 1 AS ok FROM'))).toHaveLength(1);
+    const pv2 = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
+    expect(pv2).toEqual({ enabled: true, dataset_missing: true, window_days: 90, views: { [a.id]: 0 } });
+    expect(sqls.filter((s) => s.startsWith('SELECT 1 AS ok FROM'))).toHaveLength(2); // not cached
+
+    // Existing dataset (probe returns [{ ok: 1 }]) with 0-view artifact -> omits dataset_missing and caches 0
+    clearAnalyticsCache();
+    sqls.length = 0;
+    sqlQuery.mockImplementation(async ({ query }) => {
+      sqls.push(query);
+      if (query.startsWith('SELECT 1 AS ok FROM')) return sqlResult([{ ok: 1 }]);
+      return sqlResult([]);
+    });
+    const ez1 = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
+    expect(ez1).toEqual({ enabled: true, window_days: 90, views: { [a.id]: 0 } });
+    expect(sqls.filter((s) => s.startsWith('SELECT 1 AS ok FROM'))).toHaveLength(1);
+    const ezCalls = sqls.length;
+    const ez2 = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
+    expect(ez2).toEqual(ez1);
+    expect(sqls.length).toBe(ezCalls); // cached 0 hit
+
+    // Site-wide views_90d independent cache must not cache zeros on probe-detected dataset_missing across range changes
+    clearAnalyticsCache();
+    sqls.length = 0;
+    sqlQuery.mockImplementation(async ({ query }) => {
+      sqls.push(query);
+      if (query.startsWith('SELECT COUNT(*) AS total FROM')) return sqlResult([{ total: 0 }]);
+      return sqlResult([]);
+    });
+    const ps1 = await json(await api('/api/v1/analytics?range=7d&tz=0&bots=0', { env: testEnv }), 200);
+    expect(ps1.dataset_missing).toBe(true);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT 1 AS ok FROM'))).toHaveLength(1);
+
+    sqls.length = 0;
+    const ps2 = await json(await api('/api/v1/analytics?range=24h&tz=0&bots=0', { env: testEnv }), 200);
+    expect(ps2.dataset_missing).toBe(true);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT 1 AS ok FROM'))).toHaveLength(1);
+
+    // 2. Defensive error-fallback path (if upstream throws unknown table/dataset)
+    clearAnalyticsCache();
+    sqls.length = 0;
+    sqlQuery.mockReset();
+    sqlQuery.mockImplementation(async ({ query }) => {
+      sqls.push(query);
+      throw Object.assign(new Error('Table missing_ds does not exist'), { retryable: false });
+    });
+
     const v1 = await json(await api(`/api/v1/analytics/views?ids=${a.id},${b.id}`, { env: testEnv }), 200);
     expect(v1).toEqual({ enabled: true, dataset_missing: true, window_days: 90, views: { [a.id]: 0, [b.id]: 0 } });
     const v2 = await json(await api(`/api/v1/analytics/views?ids=${a.id}`, { env: testEnv }), 200);
     expect(v2).toEqual({ enabled: true, dataset_missing: true, window_days: 90, views: { [a.id]: 0 } });
-    expect(spy).toHaveBeenCalledTimes(2);
+    expect(sqlQuery).toHaveBeenCalledTimes(2);
 
-    // Site-wide views_90d independent cache must not cache zeros on dataset_missing across range changes
     sqls.length = 0;
     const s1 = await json(await api('/api/v1/analytics?range=7d&tz=0&bots=0', { env: testEnv }), 200);
     expect(s1.dataset_missing).toBe(true);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
 
     sqls.length = 0;
     const s2 = await json(await api('/api/v1/analytics?range=24h&tz=0&bots=0', { env: testEnv }), 200);
     expect(s2.dataset_missing).toBe(true);
-    expect(sqls.filter((s) => s.startsWith('SELECT SUM(_sample_interval) AS total FROM'))).toHaveLength(1);
+    expect(sqls.filter((s) => s.startsWith('SELECT COUNT(*) AS total FROM'))).toHaveLength(1);
   });
 
   it('truncates ASCII and multi-byte UTF-8 referer hosts and paths within byte budgets', async () => {
