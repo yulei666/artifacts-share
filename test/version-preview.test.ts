@@ -37,11 +37,15 @@ function makeAnalyticsEnv() {
       points.push((dp ?? {}) as Record<string, unknown>);
     },
   };
+  const analyticsSql: AnalyticsSQLBinding = {
+    async query<T extends Record<string, unknown>>() {
+      return { data: [] as T[], rows: 0, statistics: { elapsed_ms: 1, rows_read: 0, bytes_read: 0 } };
+    },
+  };
   const testEnv: Env = {
     ...(env as unknown as Env),
     ANALYTICS: dataset,
-    CF_ACCOUNT_ID: 'acct-12345',
-    CF_API_TOKEN: 'cf-secret-token-xyz',
+    ANALYTICS_SQL: analyticsSql,
     ANALYTICS_DATASET: '',
   };
   return { testEnv, points };

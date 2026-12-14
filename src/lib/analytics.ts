@@ -96,8 +96,12 @@ export function clearAnalyticsCache(): void {
   views90dInFlight.clear();
 }
 
+function hasAnalyticsSql(env: Env): boolean {
+  return typeof env.ANALYTICS_SQL?.query === 'function';
+}
+
 export function analyticsEnabled(env: Env): boolean {
-  return !!(env.ANALYTICS && env.CF_ACCOUNT_ID?.trim() && env.CF_API_TOKEN?.trim());
+  return !!(env.ANALYTICS && hasAnalyticsSql(env));
 }
 
 export function resolveDataset(env: Env): string {
@@ -321,49 +325,90 @@ export function recordReferral(env: Env, ctx: Pick<ExecutionContext, 'waitUntil'
   }
 }
 
-// ---------------- SQL API Query Engine ----------------
+// ---------------- Analytics SQL Binding Query Engine ----------------
 
 interface SqlApiResult<T> {
   data: T[];
   missingDataset: boolean;
 }
 
-const MISSING_DATASET_RE = /does not exist|doesn't exist|unknown table|no such table|table .* not found|dataset .* not found/i;
+type SqlParams = Readonly<Record<string, AnalyticsSQLParameter>>;
 
-async function runSql<T>(env: Env, sql: string, dataset: string): Promise<SqlApiResult<T>> {
-  const accountId = env.CF_ACCOUNT_ID!.trim();
-  const token = env.CF_API_TOKEN!.trim();
-  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/analytics_engine/sql`;
+const MISSING_DATASET_RE = /does not exist|doesn't exist|unknown (?:table|dataset)|no such table|table .* not found|dataset .* not found/i;
+const MAX_SQL_RETRIES = 2;
+const RETRY_BASE_DELAY_MS = 50;
 
-  let res: Response;
-  try {
-    res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'text/plain; charset=utf-8',
-      },
-      body: sql,
-    });
-  } catch {
-    throw new HttpError(502, 'analytics_upstream_error', 'Analytics upstream request failed');
+function datasetTable(dataset: string): string {
+  return `events.analyticsEngine."${dataset}"`;
+}
+
+function toIsoUtc(unixSec: number): string {
+  return new Date(unixSec * 1000).toISOString();
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+    return (err as { message: string }).message;
   }
+  return '';
+}
 
-  const text = await res.text();
-  if (!res.ok) {
-    if ((res.status === 400 || res.status === 404) && text.includes(dataset) && MISSING_DATASET_RE.test(text)) {
-      return { data: [], missingDataset: true };
+function isRetryableError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'retryable' in err && (err as { retryable?: unknown }).retryable === true);
+}
+
+function mentionsDataset(msg: string, dataset: string): boolean {
+  const escaped = dataset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(msg);
+}
+
+async function runSql<T extends Record<string, unknown>>(
+  env: Env,
+  query: string,
+  params: SqlParams,
+  dataset: string,
+): Promise<SqlApiResult<T>> {
+  const sqlBinding = env.ANALYTICS_SQL!;
+
+  for (let attempt = 0; ; attempt++) {
+    let res: AnalyticsSQLResult<T>;
+    try {
+      res = await sqlBinding.query<T>({ query, params });
+    } catch (err) {
+      const retryable = isRetryableError(err);
+      if (retryable && attempt < MAX_SQL_RETRIES) {
+        const baseDelay = RETRY_BASE_DELAY_MS * (1 << attempt);
+        const jitter = Math.floor(Math.random() * RETRY_BASE_DELAY_MS);
+        await new Promise((r) => setTimeout(r, baseDelay + jitter));
+        continue;
+      }
+      const msg = errorMessage(err);
+      if (!retryable && mentionsDataset(msg, dataset) && MISSING_DATASET_RE.test(msg)) {
+        return { data: [], missingDataset: true };
+      }
+      console.error('analytics sql failed', msg.slice(0, 500));
+      throw new HttpError(502, 'analytics_upstream_error', 'Analytics upstream request failed');
     }
-    throw new HttpError(502, 'analytics_upstream_error', `Analytics upstream returned ${res.status}`);
-  }
 
-  let parsed: { data?: T[] };
-  try {
-    parsed = JSON.parse(text) as { data?: T[] };
-  } catch {
-    throw new HttpError(502, 'analytics_upstream_error', 'Invalid analytics upstream response');
+    if (!res || !Array.isArray(res.data)) {
+      console.error('analytics sql invalid response');
+      throw new HttpError(502, 'analytics_upstream_error', 'Invalid analytics upstream response');
+    }
+    return { data: res.data, missingDataset: false };
   }
-  return { data: Array.isArray(parsed.data) ? parsed.data : [], missingDataset: false };
+}
+
+async function datasetHasRows(env: Env, dataset: string, since90dIso: string): Promise<boolean> {
+  const tbl = datasetTable(dataset);
+  const res = await runSql<{ ok: number | string }>(
+    env,
+    `SELECT 1 AS ok FROM ${tbl} WHERE timestamp >= $start LIMIT 1`,
+    { start: since90dIso },
+    dataset,
+  );
+  return !res.missingDataset && res.data.length > 0;
 }
 
 const toInt = (v: unknown): number => {
@@ -424,7 +469,6 @@ async function runWithConcurrency(tasks: Array<() => Promise<void>>, limit: numb
 
 async function queryViews90d(
   env: Env,
-  accountId: string,
   dataset: string,
   opts: { artifact?: ArtifactRow; includeBots: boolean },
   nowMs: number,
@@ -438,7 +482,7 @@ async function queryViews90d(
     };
   }
 
-  const cacheKey = `${accountId}:${dataset}:${opts.artifact?.id ?? 'site'}:${opts.includeBots ? 1 : 0}`;
+  const cacheKey = `binding:${dataset}:${opts.artifact?.id ?? 'site'}:${opts.includeBots ? 1 : 0}`;
   const cached = views90dCache.get(cacheKey);
   if (cached && cached.exp > nowMs) return { views: cached.views, missingDataset: false };
   if (cached) views90dCache.delete(cacheKey);
@@ -447,17 +491,27 @@ async function queryViews90d(
   if (pending) return pending;
 
   const task = (async (): Promise<{ views: number; missingDataset: boolean }> => {
-    const scopeFilter = opts.artifact ? `index1 = '${opts.artifact.id}' AND ` : '';
+    const tbl = datasetTable(dataset);
+    const scopeFilter = opts.artifact ? 'index1 = $id AND ' : '';
     const botFilter = opts.includeBots ? '' : " AND blob5 NOT IN ('bot', 'cli')";
     const since90d = Math.floor(nowMs / 1000) - VIEWS_WINDOW_DAYS * 86400;
+    const since90dIso = toIsoUtc(since90d);
+    const params: SqlParams = opts.artifact
+      ? { start: since90dIso, id: opts.artifact.id }
+      : { start: since90dIso };
     // Always query rolling 90d so `views_90d` stays timezone-independent and matches `/api/v1/analytics/views`.
-    const sql = `SELECT SUM(_sample_interval) AS total FROM ${dataset} WHERE ${scopeFilter}blob1 = 'view' AND timestamp >= toDateTime(${since90d})${botFilter} FORMAT JSON`;
-    const res = await runSql<{ total: number | string }>(env, sql, dataset);
+    // Analytics SQL automatically applies `sampleInterval` weighting to COUNT(*).
+    const sql = `SELECT COUNT(*) AS total FROM ${tbl} WHERE ${scopeFilter}blob1 = 'view' AND timestamp >= $start${botFilter}`;
+    const res = await runSql<{ total: number | string }>(env, sql, params, dataset);
     const views = toInt(res.data[0]?.total);
-    if (!res.missingDataset) {
+    let missingDataset = res.missingDataset;
+    if (!missingDataset && views === 0) {
+      missingDataset = !(await datasetHasRows(env, dataset, since90dIso));
+    }
+    if (!missingDataset) {
       setBoundedCache(views90dCache, cacheKey, { exp: Date.now() + CACHE_TTL_MS, views }, CACHE_MAX);
     }
-    return { views, missingDataset: res.missingDataset };
+    return { views, missingDataset };
   })().finally(() => {
     if (views90dInFlight.get(cacheKey) === task) views90dInFlight.delete(cacheKey);
   });
@@ -472,10 +526,13 @@ export async function queryAnalytics(
 ): Promise<AnalyticsResponse> {
   if (!analyticsEnabled(env)) return { enabled: false };
 
-  const accountId = env.CF_ACCOUNT_ID!.trim();
+  if (!Number.isInteger(opts.tz) || opts.tz < -720 || opts.tz > 840) {
+    throw new HttpError(400, 'invalid_tz', 'tz must be an integer between -720 and 840');
+  }
+
   const dataset = resolveDataset(env);
   const cfg = RANGE_CONFIG[opts.range];
-  const cacheKey = `${accountId}:${dataset}:${opts.artifact?.id ?? 'site'}:${opts.artifact?.kind ?? 'site'}:${opts.range}:${opts.tz}:${opts.includeBots ? 1 : 0}`;
+  const cacheKey = `binding:${dataset}:${opts.artifact?.id ?? 'site'}:${opts.artifact?.kind ?? 'site'}:${opts.range}:${opts.tz}:${opts.includeBots ? 1 : 0}`;
   const nowMs = Date.now();
   const cached = queryCache.get(cacheKey);
   if (cached && cached.exp > nowMs) return cached.data;
@@ -489,27 +546,34 @@ export async function queryAnalytics(
   if (pending) return pending;
 
   const task = (async (): Promise<Exclude<AnalyticsResponse, { enabled: false }>> => {
-    const scopeFilter = opts.artifact ? `index1 = '${opts.artifact.id}' AND ` : '';
+    const tbl = datasetTable(dataset);
+    const scopeFilter = opts.artifact ? 'index1 = $id AND ' : '';
     const shift = 86400 + opts.tz * 60;
     const nowSec = Math.floor(nowMs / 1000);
     const currentBucket = Math.floor((nowSec + shift) / cfg.stepSec) * cfg.stepSec - shift;
     const startTs = currentBucket - (cfg.buckets - 1) * cfg.stepSec;
-    const timeFilter = `timestamp >= toDateTime(${startTs})`;
+    const baseParams: SqlParams = opts.artifact
+      ? { start: toIsoUtc(startTs), id: opts.artifact.id }
+      : { start: toIsoUtc(startTs) };
+    const timeFilter = 'timestamp >= $start';
     const botFilter = opts.includeBots ? '' : " AND blob5 NOT IN ('bot', 'cli')";
 
-    const totalsSql = `SELECT blob1 AS event, SUM(_sample_interval) AS total, COUNT(DISTINCT blob2) AS uv, SUM(if(blob4 = '', _sample_interval, 0)) AS no_ref FROM ${dataset} WHERE ${scopeFilter}blob1 IN ('view', 'download', 'referral') AND ${timeFilter}${botFilter} GROUP BY event FORMAT JSON`;
-    const seriesSql = `SELECT intDiv(toUInt32(timestamp) + ${shift}, ${cfg.stepSec}) * ${cfg.stepSec} - ${shift} AS bucket_ts, blob1 AS event, SUM(_sample_interval) AS total, COUNT(DISTINCT blob2) AS uv FROM ${dataset} WHERE ${scopeFilter}blob1 IN ('view', 'download') AND ${timeFilter}${botFilter} GROUP BY bucket_ts, event ORDER BY bucket_ts ASC FORMAT JSON`;
-    const countriesSql = `SELECT blob3 AS code, SUM(_sample_interval) AS views FROM ${dataset} WHERE ${scopeFilter}blob1 = 'view' AND blob3 != '' AND ${timeFilter}${botFilter} GROUP BY code ORDER BY views DESC LIMIT 8 FORMAT JSON`;
-    const referrersSql = `SELECT blob4 AS host, SUM(_sample_interval) AS hits FROM ${dataset} WHERE ${scopeFilter}blob1 IN ('referral', 'view') AND blob4 != '' AND blob4 != '${INTERNAL_REFERER}' AND ${timeFilter}${botFilter} GROUP BY host ORDER BY hits DESC LIMIT 8 FORMAT JSON`;
-    const devicesSql = `SELECT blob5 AS device, SUM(_sample_interval) AS views FROM ${dataset} WHERE ${scopeFilter}blob1 = 'view' AND blob5 != '' AND ${timeFilter}${botFilter} GROUP BY device ORDER BY views DESC FORMAT JSON`;
+    // Analytics SQL automatically weights COUNT(*) and countIf() by `sampleInterval`
+    // (COUNT(DISTINCT blob2) is not sample-weighted under adaptive sampling).
+    const totalsSql = `SELECT blob1 AS event, COUNT(*) AS total, COUNT(DISTINCT blob2) AS uv, countIf(blob4 = '') AS no_ref FROM ${tbl} WHERE ${scopeFilter}blob1 IN ('view', 'download', 'referral') AND ${timeFilter}${botFilter} GROUP BY event`;
+    const seriesSql = `SELECT intDiv(toUnixTimestamp(timestamp) + ${shift}, ${cfg.stepSec}) * ${cfg.stepSec} - ${shift} AS bucket_ts, blob1 AS event, COUNT(*) AS total, COUNT(DISTINCT blob2) AS uv FROM ${tbl} WHERE ${scopeFilter}blob1 IN ('view', 'download') AND ${timeFilter}${botFilter} GROUP BY bucket_ts, event ORDER BY bucket_ts ASC`;
+    const countriesSql = `SELECT blob3 AS code, COUNT(*) AS views FROM ${tbl} WHERE ${scopeFilter}blob1 = 'view' AND blob3 != '' AND ${timeFilter}${botFilter} GROUP BY code ORDER BY views DESC LIMIT 8`;
+    const referrersSql = `SELECT blob4 AS host, COUNT(*) AS hits FROM ${tbl} WHERE ${scopeFilter}blob1 IN ('referral', 'view') AND blob4 != '' AND blob4 != $internalRef AND ${timeFilter}${botFilter} GROUP BY host ORDER BY hits DESC LIMIT 8`;
+    const referrersParams: SqlParams = { ...baseParams, internalRef: INTERNAL_REFERER };
+    const devicesSql = `SELECT blob5 AS device, COUNT(*) AS views FROM ${tbl} WHERE ${scopeFilter}blob1 = 'view' AND blob5 != '' AND ${timeFilter}${botFilter} GROUP BY device ORDER BY views DESC`;
 
     const needPaths = opts.artifact?.kind === 'folder';
     const needTopArtifacts = !opts.artifact;
 
     const extraSql = needPaths
-      ? `SELECT blob6 AS path, SUM(_sample_interval) AS views FROM ${dataset} WHERE ${scopeFilter}blob1 = 'view' AND blob6 != '' AND ${timeFilter}${botFilter} GROUP BY path ORDER BY views DESC LIMIT 8 FORMAT JSON`
+      ? `SELECT blob6 AS path, COUNT(*) AS views FROM ${tbl} WHERE ${scopeFilter}blob1 = 'view' AND blob6 != '' AND ${timeFilter}${botFilter} GROUP BY path ORDER BY views DESC LIMIT 8`
       : needTopArtifacts
-        ? `SELECT index1 AS id, SUM(_sample_interval) AS views, COUNT(DISTINCT blob2) AS visitors FROM ${dataset} WHERE blob1 = 'view' AND index1 != '' AND ${timeFilter}${botFilter} GROUP BY id ORDER BY views DESC LIMIT 10 FORMAT JSON`
+        ? `SELECT index1 AS id, COUNT(*) AS views, COUNT(DISTINCT blob2) AS visitors FROM ${tbl} WHERE blob1 = 'view' AND index1 != '' AND ${timeFilter}${botFilter} GROUP BY id ORDER BY views DESC LIMIT 10`
         : null;
 
     const state: {
@@ -524,27 +588,27 @@ export async function queryAnalytics(
 
     const sqlTasks: Array<() => Promise<void>> = [
       async () => {
-        state.views90dRes = await queryViews90d(env, accountId, dataset, opts, nowMs);
+        state.views90dRes = await queryViews90d(env, dataset, opts, nowMs);
       },
       async () => {
-        state.totalsRes = await runSql(env, totalsSql, dataset);
+        state.totalsRes = await runSql(env, totalsSql, baseParams, dataset);
       },
       async () => {
-        state.seriesRes = await runSql(env, seriesSql, dataset);
+        state.seriesRes = await runSql(env, seriesSql, baseParams, dataset);
       },
       async () => {
-        state.countriesRes = await runSql(env, countriesSql, dataset);
+        state.countriesRes = await runSql(env, countriesSql, baseParams, dataset);
       },
       async () => {
-        state.referrersRes = await runSql(env, referrersSql, dataset);
+        state.referrersRes = await runSql(env, referrersSql, referrersParams, dataset);
       },
       async () => {
-        state.devicesRes = await runSql(env, devicesSql, dataset);
+        state.devicesRes = await runSql(env, devicesSql, baseParams, dataset);
       },
     ];
     if (extraSql) {
       sqlTasks.push(async () => {
-        state.extraRes = await runSql<Record<string, unknown>>(env, extraSql, dataset);
+        state.extraRes = await runSql<Record<string, unknown>>(env, extraSql, baseParams, dataset);
       });
     }
     await runWithConcurrency(sqlTasks, MAX_WAE_CONCURRENCY);
@@ -557,7 +621,7 @@ export async function queryAnalytics(
     const extraRes = state.extraRes;
     const views90dRes = state.views90dRes!;
 
-    const datasetMissing =
+    const rawMissingDataset =
       views90dRes.missingDataset ||
       [totalsRes, seriesRes, countriesRes, referrersRes, devicesRes, extraRes].some((r) => r?.missingDataset);
 
@@ -597,6 +661,16 @@ export async function queryAnalytics(
     const devices = devicesRes.data
       .map((r) => ({ type: String(r.device ?? '').trim() as AnalyticsDevice, views: toInt(r.views) }))
       .filter((r) => VALID_DEVICES.has(r.type) && r.views > 0);
+
+    const hasAnyData =
+      views > 0 ||
+      visitors > 0 ||
+      downloads > 0 ||
+      views90d > 0 ||
+      countries.length > 0 ||
+      referrers.length > 0 ||
+      devices.length > 0;
+    const datasetMissing = !hasAnyData && rawMissingDataset;
 
     const result: Exclude<AnalyticsResponse, { enabled: false }> = {
       enabled: true,
@@ -690,10 +764,9 @@ export async function queryAnalyticsViews(env: Env, ids: string[]): Promise<Anal
     throw new HttpError(400, 'invalid_ids', 'Invalid artifact ID');
   }
 
-  const accountId = env.CF_ACCOUNT_ID!.trim();
   const dataset = resolveDataset(env);
   const nowMs = Date.now();
-  const keyOf = (id: string) => `${accountId}:${dataset}:${id}`;
+  const keyOf = (id: string) => `binding:${dataset}:${id}`;
 
   const views: Record<string, number> = {};
   const waiters: Array<{ id: string; promise: Promise<{ views: number; missingDataset: boolean }> }> = [];
@@ -719,24 +792,43 @@ export async function queryAnalyticsViews(env: Env, ids: string[]): Promise<Anal
   if (toFetch.length > 0) {
     toFetch.sort();
     const sinceSec = Math.floor(nowMs / 1000) - VIEWS_WINDOW_DAYS * 86400;
-    const idList = toFetch.map((id) => `'${id}'`).join(', ');
-    const sql = `SELECT index1 AS id, SUM(_sample_interval) AS views FROM ${dataset} WHERE blob1 = 'view' AND index1 IN (${idList}) AND timestamp >= toDateTime(${sinceSec}) AND blob5 NOT IN ('bot', 'cli') GROUP BY id FORMAT JSON`;
+    const sinceIso = toIsoUtc(sinceSec);
+    const hasPositiveCached = Object.values(views).some((v) => v > 0);
+    const tbl = datasetTable(dataset);
+    const params: Record<string, AnalyticsSQLParameter> = { start: sinceIso };
+    const idPlaceholders = toFetch
+      .map((id, i) => {
+        const key = `id${i}`;
+        params[key] = id;
+        return `$${key}`;
+      })
+      .join(', ');
+    const sql = `SELECT index1 AS id, COUNT(*) AS views FROM ${tbl} WHERE blob1 = 'view' AND index1 IN (${idPlaceholders}) AND timestamp >= $start AND blob5 NOT IN ('bot', 'cli') GROUP BY id`;
 
     const batchPromise = (async () => {
-      const res = await runSql<{ id: string; views: number | string }>(env, sql, dataset);
+      const res = await runSql<{ id: string; views: number | string }>(env, sql, params, dataset);
       const fetched = new Map<string, number>();
       for (const id of toFetch) fetched.set(id, 0);
+      let hasPositiveFetched = false;
       for (const row of res.data) {
         const id = String(row.id ?? '').trim();
-        if (fetched.has(id)) fetched.set(id, toInt(row.views));
+        if (fetched.has(id)) {
+          const count = toInt(row.views);
+          fetched.set(id, count);
+          if (count > 0) hasPositiveFetched = true;
+        }
       }
-      if (!res.missingDataset) {
+      let missingDataset = res.missingDataset;
+      if (!missingDataset && !hasPositiveFetched && !hasPositiveCached) {
+        missingDataset = !(await datasetHasRows(env, dataset, sinceIso));
+      }
+      if (!missingDataset) {
         const exp = Date.now() + CACHE_TTL_MS;
         for (const [id, count] of fetched) {
           setBoundedCache(viewsCache, keyOf(id), { exp, views: count }, VIEWS_CACHE_MAX);
         }
       }
-      return { fetched, missingDataset: res.missingDataset };
+      return { fetched, missingDataset };
     })();
 
     for (const id of toFetch) {

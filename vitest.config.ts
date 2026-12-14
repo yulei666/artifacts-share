@@ -1,13 +1,13 @@
 import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-plugin';
-import { copyFileSync, existsSync } from 'node:fs';
+import { copyFileSync } from 'node:fs';
 import { defineConfig } from 'vitest/config';
 
 /**
- * wrangler.toml is local-only (gitignored). Without it (fresh clone / CI), test against the committed
- * example; wrangler infers the format from the extension, so it is copied to a .toml name first.
+ * Always test against the committed wrangler.toml.example (copied to a .toml path so wrangler infers
+ * the format) rather than a developer's gitignored wrangler.toml, keeping tests deterministic and
+ * isolated from local/production bindings such as [analytics] or [[analytics_engine_datasets]].
  */
 function wranglerConfig(): string {
-  if (existsSync('./wrangler.toml')) return './wrangler.toml';
   copyFileSync('./wrangler.toml.example', './wrangler.test.toml');
   return './wrangler.test.toml';
 }
@@ -17,6 +17,7 @@ export default defineConfig(async () => {
   return {
     plugins: [
       cloudflareTest({
+        remoteBindings: false,
         wrangler: { configPath: wranglerConfig() },
         miniflare: {
           bindings: {
@@ -29,8 +30,6 @@ export default defineConfig(async () => {
             ADMIN_USERNAME: '',
             TURNSTILE_SITE_KEY: '',
             TURNSTILE_SECRET_KEY: '',
-            CF_ACCOUNT_ID: '',
-            CF_API_TOKEN: '',
             ANALYTICS_DATASET: '',
             SECRET_KEY: 'test-secret-key-0123456789abcdef',
             ADMIN_BOOTSTRAP_PASSWORD: 'bootstrap-pass',
